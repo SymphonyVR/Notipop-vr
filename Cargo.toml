@@ -1,0 +1,71 @@
+[package]
+name = "vr-notifications"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "Lightweight standalone VR notification forwarder powered by NexaEngine Embedded"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "vr_notifications"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vr-notifications"
+path = "src/main.rs"
+
+[features]
+default = ["steamvr"]
+# Enable live SteamVR OpenVR overlay integration (compiles openvr_sys C++/CMake bindings).
+steamvr = ["dep:openvr_sys"]
+
+[dependencies]
+# NexaEngine Embedded rendering stack (renderer-core + CPU raster; pulls nexa-font).
+# Zero gameplay ECS, Scene System, physics, audio, video, or wgpu device dependency.
+nexa-render-core = { path = "../NexaEngine/crates/nexa-render-core" }
+nexa-render-cpu = { path = "../NexaEngine/crates/nexa-render-cpu" }
+
+# Configuration serialization (RON).
+serde = { version = "1.0", features = ["derive"] }
+ron = "0.12"
+
+# App icon decoding (Windows notification logo streams) and preview PNG output.
+image = { version = "0.25.5", default-features = false, features = ["png", "jpeg", "bmp", "ico"] }
+
+# Safe runtime-dispatched SIMD (AVX2 / SSE4.2 / SSE2 / scalar fallback) for CPU CAS sharpening.
+fearless_simd = { version = "1.0.0", default-features = false, features = ["std"] }
+
+# Native SteamVR OpenVR overlay bindings (MIT).
+openvr_sys = { version = "2.1.4", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Management_Deployment",
+    "Storage_Streams",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[[bench]]
+name = "render_benchmark"
+harness = false
+
+[profile.dev.package.openvr_sys]
+# OpenVR's CMake Debug target links MSVCRTD (/MDd), which conflicts with Rust's release CRT (/MD).
+# Building openvr_sys optimized ensures CMake selects Release (/MD) cleanly in debug tests too.
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

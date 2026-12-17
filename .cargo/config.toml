@@ -1,0 +1,4 @@
+[env]
+# CMake 3.31 does not recognize Visual Studio 18 2026 generator auto-selected by cmake-rs.
+# NMake Makefiles invokes the active MSVC toolchain cleanly across VS versions.
+CMAKE_GENERATOR = { value = "NMake Makefiles", force = false }

@@ -1,0 +1,274 @@
+#[cfg(feature = "steamvr")]
+pub mod steamvr;
+
+use std::fmt;
+
+use crate::config::OverlayConfig;
+
+/// Runtime lifecycle signal reported by a VR presenter during bounded health checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrRuntimeStatus {
+    Connected,
+    Disconnected,
+    QuitRequested,
+}
+
+/// Errors returned by VR overlay presentation backends.
+#[derive(Debug, Clone)]
+pub enum VrError {
+    RuntimeNotInstalled,
+    RuntimeNotRunning(String),
+    OverlayError(String),
+    InvalidPayload(&'static str),
+}
+
+impl fmt::Display for VrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RuntimeNotInstalled => write!(f, "VR runtime is not installed"),
+            Self::RuntimeNotRunning(msg) => write!(f, "VR runtime unavailable: {msg}"),
+            Self::OverlayError(msg) => write!(f, "VR overlay error: {msg}"),
+            Self::InvalidPayload(msg) => write!(f, "invalid overlay pixel payload: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for VrError {}
+
+/// Compile-time VR presentation contract (static dispatch via generics; no `dyn` in hot paths).
+pub trait VrPresenter {
+    fn is_connected(&self) -> bool;
+    fn try_connect(&mut self, config: &OverlayConfig) -> Result<bool, VrError>;
+    fn poll_runtime_events(&mut self) -> VrRuntimeStatus;
+    fn configure_overlay(&mut self, config: &OverlayConfig) -> Result<(), VrError>;
+    /// Optional HMD-matched offscreen resolution (`width_px`, `height_px`) derived from the
+    /// connected headset's recommended eye target and projection FOV.
+    fn recommended_overlay_resolution(&self, _config: &OverlayConfig) -> Option<(u32, u32)> {
+        None
+    }
+    fn submit_rgba8(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), VrError>;
+    fn set_alpha(&mut self, alpha: f32) -> Result<(), VrError>;
+    fn show(&mut self) -> Result<(), VrError>;
+    fn hide(&mut self) -> Result<(), VrError>;
+    fn shutdown(&mut self);
+}
+
+/// Deterministic zero-overhead presenter used for headless verification, tests, and benchmarks.
+#[derive(Debug, Default)]
+pub struct HeadlessPresenter {
+    pub connected: bool,
+    pub visible: bool,
+    pub current_alpha: f32,
+    pub submit_count: u64,
+    pub alpha_update_count: u64,
+    pub show_count: u64,
+    pub hide_count: u64,
+    pub last_dimensions: (u32, u32),
+    pub last_payload_bytes: usize,
+    pub fail_next_submit: bool,
+    pub simulate_quit: bool,
+    pub simulated_hmd_resolution: Option<(u32, u32)>,
+}
+
+impl HeadlessPresenter {
+    pub fn new_connected() -> Self {
+        Self {
+            connected: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl VrPresenter for HeadlessPresenter {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn try_connect(&mut self, config: &OverlayConfig) -> Result<bool, VrError> {
+        self.connected = true;
+        self.current_alpha = config.opacity;
+        Ok(true)
+    }
+
+    fn poll_runtime_events(&mut self) -> VrRuntimeStatus {
+        if self.simulate_quit {
+            self.simulate_quit = false;
+            self.connected = false;
+            self.visible = false;
+            return VrRuntimeStatus::QuitRequested;
+        }
+        if self.connected {
+            VrRuntimeStatus::Connected
+        } else {
+            VrRuntimeStatus::Disconnected
+        }
+    }
+
+    fn configure_overlay(&mut self, config: &OverlayConfig) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.current_alpha = config.opacity;
+        Ok(())
+    }
+
+    fn recommended_overlay_resolution(&self, _config: &OverlayConfig) -> Option<(u32, u32)> {
+        self.connected.then_some(self.simulated_hmd_resolution).flatten()
+    }
+
+    fn submit_rgba8(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        if self.fail_next_submit {
+            self.fail_next_submit = false;
+            return Err(VrError::OverlayError("simulated submit failure".into()));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(VrError::InvalidPayload("dimensions overflow"))?;
+        if rgba.len() != expected {
+            return Err(VrError::InvalidPayload("RGBA8 length mismatch"));
+        }
+        self.submit_count += 1;
+        self.last_dimensions = (width, height);
+        self.last_payload_bytes = rgba.len();
+        Ok(())
+    }
+
+    fn set_alpha(&mut self, alpha: f32) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.current_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.alpha_update_count += 1;
+        Ok(())
+    }
+
+    fn show(&mut self) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.visible = true;
+        self.show_count += 1;
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.visible = false;
+        self.hide_count += 1;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.connected = false;
+        self.visible = false;
+    }
+}
+
+/// Compute a 3×4 row-major OpenVR transform matrix for a headset-relative overlay.
+///
+/// OpenVR coordinates: `+X` right, `+Y` up, `-Z` forward.
+/// Applies yaw (around `+Y`), then pitch (around `+X`), then translation `[tx, ty, tz]`.
+pub fn headset_relative_matrix(
+    position_meters: [f32; 3],
+    pitch_deg: f32,
+    yaw_deg: f32,
+) -> [[f32; 4]; 3] {
+    let p = pitch_deg.to_radians();
+    let y = yaw_deg.to_radians();
+    let (sp, cp) = p.sin_cos();
+    let (sy, cy) = y.sin_cos();
+
+    // R = R_y(yaw) * R_x(pitch)
+    [
+        [cy, sy * sp, sy * cp, position_meters[0]],
+        [0.0, cp, -sp, position_meters[1]],
+        [-sy, cy * sp, cy * cp, position_meters[2]],
+    ]
+}
+
+/// Compute an HMD-PPD-matched overlay buffer resolution `(width, height)` aligned to
+/// multiples of 4 so un-mipmapped OpenVR bilinear sampling stays in the `~1.15x..1.25x`
+/// sharpness sweet spot instead of suffering >2x minification aliasing.
+///
+/// `eye_width` comes from `IVRSystem::GetRecommendedRenderTargetSize`, and `tan_span_x`
+/// is `|right - left|` from `IVRSystem::GetProjectionRaw`.
+pub fn compute_hmd_matched_resolution(
+    eye_width: u32,
+    tan_span_x: f32,
+    config: &OverlayConfig,
+) -> Option<(u32, u32)> {
+    if eye_width == 0 || !tan_span_x.is_finite() || tan_span_x <= 0.1 {
+        return None;
+    }
+    let [px, py, pz] = config.position_meters;
+    let dist = (px * px + py * py + pz * pz).sqrt();
+    if !dist.is_finite() || dist < 0.15 {
+        return None;
+    }
+    let phys_w = if config.physical_width_meters.is_finite() {
+        config.physical_width_meters.clamp(0.10, 2.0)
+    } else {
+        0.56
+    };
+    let oversample = if config.ppd_oversample.is_finite() {
+        config.ppd_oversample.clamp(1.0, 2.0)
+    } else {
+        1.20
+    };
+
+    let hmd_px_w = (eye_width as f32) * ((phys_w / dist) / tan_span_x);
+    let raw_w = (hmd_px_w * oversample).round();
+    if !raw_w.is_finite() {
+        return None;
+    }
+    let target_w = round_to_mult4((raw_w as u32).clamp(512, 1280), 512, 1280);
+
+    let aspect_h_over_w = (config.height_px.max(96) as f32) / (config.width_px.max(256) as f32);
+    let raw_h = ((target_w as f32) * aspect_h_over_w).round() as u32;
+    let target_h = round_to_mult4(raw_h.clamp(160, 512), 160, 512);
+    Some((target_w, target_h))
+}
+
+#[inline]
+fn round_to_mult4(val: u32, min: u32, max: u32) -> u32 {
+    let rounded = (val.saturating_add(2)) & !3;
+    rounded.clamp(min, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_angles_produce_identity_rotation_with_translation() {
+        let m = headset_relative_matrix([0.0, -0.18, -1.15], 0.0, 0.0);
+        assert!((m[0][0] - 1.0).abs() < 1e-6);
+        assert!((m[1][1] - 1.0).abs() < 1e-6);
+        assert!((m[2][2] - 1.0).abs() < 1e-6);
+        assert_eq!([m[0][3], m[1][3], m[2][3]], [0.0, -0.18, -1.15]);
+    }
+
+    #[test]
+    fn hmd_matched_resolution_targets_bilinear_sweet_spot_and_mult4() {
+        let cfg = OverlayConfig::default();
+        // Pico Neo 3 Pro typical recommended eye width (~2560 px) & ~98 deg horizontal FOV (tan_span ~2.30).
+        let (w, h) = compute_hmd_matched_resolution(2560, 2.30, &cfg).expect("valid resolution");
+        assert_eq!(w % 4, 0);
+        assert_eq!(h % 4, 0);
+        assert!((512..=1280).contains(&w));
+        assert!((160..=512).contains(&h));
+        // 2560 * ((0.56 / 1.154) / 2.30) * 1.20 ≈ 648 px wide x 204 px tall.
+        assert!((620..=680).contains(&w), "unexpected width {w}");
+        assert!((192..=216).contains(&h), "unexpected height {h}");
+    }
+}

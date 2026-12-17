@@ -1,0 +1,17 @@
+{
+  "source": "builtin",
+  "applications": [
+    {
+      "app_key": "nexavr.notifications.overlay",
+      "launch_type": "binary",
+      "binary_path_windows": "../../target/release/vr-notifications.exe",
+      "is_dashboard_overlay": false,
+      "strings": {
+        "en_us": {
+          "name": "VR Notifications",
+          "description": "Lightweight OS notification forwarder powered by NexaEngine Embedded"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,504 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use vr_notifications::app::NotificationApp;
+use vr_notifications::config::AppConfig;
+use vr_notifications::notification::{AppIcon, Notification, NotificationId};
+use vr_notifications::platform::PlatformEvent;
+use vr_notifications::ui::EmbeddedNotificationRenderer;
+use vr_notifications::vr::{HeadlessPresenter, VrPresenter};
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path = PathBuf::from("vr-notifications.ron");
+    let mut mode = Mode::Daemon;
+    let mut identity_relaunched = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            "--identity-relaunched" => {
+                identity_relaunched = true;
+            }
+            "--unregister-identity" => {
+                mode = Mode::UnregisterIdentity;
+            }
+            "--config" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| "--config requires a file path".to_owned())?;
+                config_path = PathBuf::from(path);
+            }
+            "--write-default-config" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| "--write-default-config requires a file path".to_owned())?;
+                mode = Mode::WriteDefaultConfig(PathBuf::from(path));
+            }
+            "--render-preview" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| "--render-preview requires an output PNG path".to_owned())?;
+                mode = Mode::RenderPreview(PathBuf::from(path));
+            }
+            "--probe-windows" => {
+                mode = Mode::ProbeWindows;
+            }
+            "--probe-steamvr" => {
+                mode = Mode::ProbeSteamVr;
+            }
+            "--dry-run" => {
+                mode = Mode::DryRun;
+            }
+            "--register-steamvr-autostart" => {
+                mode = Mode::SetAutostart(true);
+            }
+            "--unregister-steamvr-autostart" => {
+                mode = Mode::SetAutostart(false);
+            }
+            other => {
+                return Err(format!("unknown argument `{other}` (use --help for usage)"));
+            }
+        }
+        i += 1;
+    }
+
+    // Modes that do not require parsing user RON config run before `load_or_default`,
+    // so a malformed config file never blocks `--unregister-identity` or `--write-default-config`.
+    match mode {
+        Mode::WriteDefaultConfig(path) => {
+            AppConfig::default()
+                .validated()
+                .save(&path)
+                .map_err(|e| e.to_string())?;
+            println!("Wrote default RON configuration to {}", path.display());
+            return Ok(());
+        }
+        Mode::UnregisterIdentity => return run_unregister_identity(),
+        _ => {}
+    }
+
+    let config = AppConfig::load_or_default(&config_path).map_err(|e| e.to_string())?;
+
+    match mode {
+        Mode::WriteDefaultConfig(_) | Mode::UnregisterIdentity => unreachable!(),
+        Mode::RenderPreview(path) => run_render_preview(&config, &path),
+        Mode::ProbeWindows => {
+            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+                return Ok(());
+            }
+            run_probe_windows()
+        }
+        Mode::ProbeSteamVr => run_probe_steamvr(&config),
+        Mode::SetAutostart(enable) => run_set_autostart(&config, enable),
+        Mode::DryRun => {
+            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+                return Ok(());
+            }
+            run_daemon_headless(config)
+        }
+        Mode::Daemon => {
+            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+                return Ok(());
+            }
+            run_daemon_steamvr(config)
+        }
+    }
+}
+
+enum Mode {
+    Daemon,
+    DryRun,
+    ProbeWindows,
+    ProbeSteamVr,
+    RenderPreview(PathBuf),
+    WriteDefaultConfig(PathBuf),
+    SetAutostart(bool),
+    UnregisterIdentity,
+}
+
+fn print_help() {
+    println!(
+        "vr-notifications — Lightweight VR notification forwarder (NexaEngine Embedded)\n\
+         \n\
+         USAGE:\n\
+           vr-notifications [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           --config <PATH>                  Load RON config (default: vr-notifications.ron)\n\
+           --write-default-config <PATH>    Write default RON config and exit\n\
+           --render-preview <OUT.png>       Render sample notification card via NexaEngine CPU\n\
+           --probe-windows                  Phase 0 probe: verify Windows Package Identity & WinRT listener\n\
+           --probe-steamvr                  Phase 0/3 probe: submit rendered card to SteamVR overlay\n\
+           --dry-run                        Run Windows listener without SteamVR (headless presenter)\n\
+           --register-steamvr-autostart     Register SteamVR application manifest auto-launch\n\
+           --unregister-steamvr-autostart   Disable SteamVR application manifest auto-launch\n\
+           --unregister-identity            Remove auto-registered Windows Package Identity\n\
+           -h, --help                       Show this help"
+    );
+}
+
+fn sample_notification() -> (Notification, AppIcon) {
+    let notif = Notification {
+        id: NotificationId(1),
+        app_id: "com.squirrel.Discord.Discord".into(),
+        app_name: "Discord".into(),
+        title: "Alex".into(),
+        body: "Are you joining us in VR tonight? Room opens in 5 minutes.".into(),
+        created_at: SystemTime::now(),
+    };
+    // Synthesize a crisp 64x64 rounded badge icon so preview validates image blitting too.
+    let size = 64u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let dist = dx.hypot(dy);
+            let off = ((y * size + x) * 4) as usize;
+            if dist <= 28.0 {
+                // Soft blurple disc with a white inner chat glyph bar.
+                let in_glyph = (18..46).contains(&x) && (22..38).contains(&y);
+                let in_tail = (22..30).contains(&x) && (38..44).contains(&y);
+                if in_glyph || in_tail {
+                    rgba[off..off + 4].copy_from_slice(&[248, 250, 252, 255]);
+                } else {
+                    rgba[off..off + 4].copy_from_slice(&[88, 101, 242, 255]);
+                }
+            }
+        }
+    }
+    let icon = AppIcon::from_rgba8(size, size, &rgba, 1).expect("valid sample icon");
+    (notif, icon)
+}
+
+fn run_render_preview(config: &AppConfig, path: &Path) -> Result<(), String> {
+    let mut renderer = EmbeddedNotificationRenderer::new(&config.overlay);
+    let (notif, icon) = sample_notification();
+
+    // Warm pass + measured second pass so user sees both cold and warm times.
+    let _ = renderer.render_notification(&notif, Some(&icon), SystemTime::now());
+    let cold_ms = renderer.stats().last_render_duration.as_secs_f64() * 1000.0;
+
+    let _ = renderer.render_notification(&notif, Some(&icon), SystemTime::now());
+    let stats = renderer.stats();
+    let warm_ms = stats.last_render_duration.as_secs_f64() * 1000.0;
+
+    renderer.save_preview_png(path)?;
+    println!(
+        "Rendered {}x{} RGBA8 ({} bytes) preview to {} (cold: {:.2} ms, warm: {:.2} ms)",
+        stats.width,
+        stats.height,
+        stats.rgba_payload_bytes,
+        path.display(),
+        cold_ms,
+        warm_ms
+    );
+    Ok(())
+}
+
+fn ensure_windows_identity_or_relaunch(
+    original_args: &[String],
+    already_relaunched: bool,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if vr_notifications::platform::windows::current_package_full_name().is_some() {
+            return Ok(false);
+        }
+        if already_relaunched {
+            return Err(
+                "Windows Package Identity is still inactive after automatic registration.\n\
+                 Check that Windows Developer Mode is enabled (Settings -> System -> For developers)."
+                    .to_owned(),
+            );
+        }
+
+        println!("First-time setup: registering Windows Package Identity automatically...");
+        vr_notifications::platform::windows::register_sparse_identity_for_current_exe()
+            .map_err(|e| e.to_string())?;
+
+        // Windows attaches Package Identity at process creation time, so relaunch ourselves once
+        // inheriting stdio and forwarding the child's exact exit code.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(original_args);
+        cmd.arg("--identity-relaunched");
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to relaunch with Package Identity: {e}"))?;
+
+        // Ignore Ctrl+C / Ctrl+Break in the waiting parent so the relaunched child can run
+        // graceful shutdown (`SteamVrOverlay::shutdown` + WinRT cleanup) before the parent exits.
+        let _ctrl_guard = ParentCtrlIgnoreGuard::install();
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for relaunched process: {e}"))?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (original_args, already_relaunched);
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn parent_ignore_ctrl(ctrl_type: u32) -> windows::core::BOOL {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    windows::core::BOOL(i32::from(
+        ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+struct ParentCtrlIgnoreGuard;
+
+#[cfg(target_os = "windows")]
+impl ParentCtrlIgnoreGuard {
+    fn install() -> Self {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        // SAFETY: `parent_ignore_ctrl` has exact `PHANDLER_ROUTINE` ABI and performs no unsafe memory access.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(parent_ignore_ctrl), true);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ParentCtrlIgnoreGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        // SAFETY: Paired 1:1 with `SetConsoleCtrlHandler(Some(parent_ignore_ctrl), true)`.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(parent_ignore_ctrl), false);
+        }
+    }
+}
+
+fn run_unregister_identity() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let removed = vr_notifications::platform::windows::unregister_sparse_identity()
+            .map_err(|e| e.to_string())?;
+        if removed {
+            println!("Unregistered NexaVR.Notifications Windows Package Identity.");
+        } else {
+            println!("NexaVR.Notifications Windows Package Identity was not registered.");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows Package Identity is only applicable on Windows".to_owned())
+    }
+}
+
+fn run_probe_windows() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        match vr_notifications::platform::windows::probe_windows_notifications() {
+            Ok(report) => {
+                println!(
+                    "Windows Package Identity: {}",
+                    report.package_full_name.as_deref().unwrap_or("<none>")
+                );
+                println!("Notification Access:      {:?}", report.access_status);
+                println!("Active Toast Count:       {}", report.active_toast_count);
+                if !report.logo_samples.is_empty() {
+                    println!("App Logo Diagnostics (privacy-safe, up to 8 distinct apps):");
+                    for entry in &report.logo_samples {
+                        println!("  - {} => {}", entry.app_id, entry.status);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows notification probe is only supported on Windows".to_owned())
+    }
+}
+
+fn run_probe_steamvr(config: &AppConfig) -> Result<(), String> {
+    #[cfg(feature = "steamvr")]
+    {
+        use vr_notifications::vr::steamvr::SteamVrOverlay;
+
+        println!(
+            "SteamVR runtime installed: {}",
+            SteamVrOverlay::is_runtime_installed()
+        );
+        println!(
+            "HMD present:               {}",
+            SteamVrOverlay::is_hmd_present()
+        );
+
+        let mut overlay = SteamVrOverlay::new();
+        overlay
+            .try_connect(&config.overlay)
+            .map_err(|e| e.to_string())?;
+
+        let mut renderer = if config.overlay.auto_match_hmd_ppd
+            && let Some((hw, hh)) = overlay.recommended_overlay_resolution(&config.overlay)
+        {
+            EmbeddedNotificationRenderer::new_for_hmd(hw, hh, &config.overlay)
+        } else {
+            EmbeddedNotificationRenderer::new(&config.overlay)
+        };
+        let (notif, icon) = sample_notification();
+        let (w, h) = renderer.dimensions();
+        let rgba = renderer.render_notification(&notif, Some(&icon), SystemTime::now());
+
+        overlay.submit_rgba8(w, h, rgba).map_err(|e| e.to_string())?;
+        overlay.set_alpha(config.overlay.opacity).map_err(|e| e.to_string())?;
+        overlay.show().map_err(|e| e.to_string())?;
+
+        println!(
+            "SteamVR overlay active ({w}x{h}, {:.2} m wide, curvature {:.2}, CAS {:.2}). Displaying sample card for 6 seconds...",
+            config.overlay.physical_width_meters,
+            config.overlay.curvature,
+            config.overlay.sharpen_strength
+        );
+        std::thread::sleep(Duration::from_secs(6));
+        overlay.hide().map_err(|e| e.to_string())?;
+        overlay.shutdown();
+        println!("SteamVR overlay probe completed cleanly.");
+        Ok(())
+    }
+    #[cfg(not(feature = "steamvr"))]
+    {
+        let _ = config;
+        Err("Binary was built without the `steamvr` feature".to_owned())
+    }
+}
+
+fn run_set_autostart(config: &AppConfig, enable: bool) -> Result<(), String> {
+    #[cfg(feature = "steamvr")]
+    {
+        use vr_notifications::vr::steamvr::SteamVrOverlay;
+
+        let mut overlay = SteamVrOverlay::new();
+        overlay
+            .try_connect(&config.overlay)
+            .map_err(|e| e.to_string())?;
+        let manifest = PathBuf::from("packaging/steamvr/vr-notifications.vrmanifest");
+        overlay
+            .set_autostart_manifest(&manifest, enable)
+            .map_err(|e| e.to_string())?;
+        overlay.shutdown();
+        println!(
+            "SteamVR autostart {} for {}",
+            if enable { "enabled" } else { "disabled" },
+            manifest.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(feature = "steamvr"))]
+    {
+        let _ = (config, enable);
+        Err("Binary was built without the `steamvr` feature".to_owned())
+    }
+}
+
+fn run_daemon_headless(config: AppConfig) -> Result<(), String> {
+    let presenter = HeadlessPresenter::new_connected();
+    run_daemon_with_presenter(config, presenter)
+}
+
+fn run_daemon_steamvr(config: AppConfig) -> Result<(), String> {
+    #[cfg(feature = "steamvr")]
+    {
+        let presenter = vr_notifications::vr::steamvr::SteamVrOverlay::new();
+        run_daemon_with_presenter(config, presenter)
+    }
+    #[cfg(not(feature = "steamvr"))]
+    {
+        run_daemon_headless(config)
+    }
+}
+
+fn run_daemon_with_presenter<P: VrPresenter>(config: AppConfig, presenter: P) -> Result<(), String> {
+    let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(256);
+    let stop = install_shutdown_signal(tx.clone());
+    let mut app = NotificationApp::new(config, presenter, Instant::now());
+
+    #[cfg(target_os = "windows")]
+    let _listener = vr_notifications::platform::windows::WindowsNotificationListener::start(
+        tx,
+        app.cached_icon_apps_handle(),
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tx;
+        return Err("OS notification listener is currently implemented for Windows only".to_owned());
+    }
+
+    println!("VR Notification System running (event-driven, idle CPU <0.1%). Press Ctrl+C to exit.");
+    app.run_event_loop(&rx, &stop);
+    println!("VR Notification System shut down cleanly.");
+    Ok(())
+}
+
+static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static SHUTDOWN_WAKE: OnceLock<mpsc::SyncSender<PlatformEvent>> = OnceLock::new();
+
+fn install_shutdown_signal(wake_tx: mpsc::SyncSender<PlatformEvent>) -> Arc<AtomicBool> {
+    let flag = SHUTDOWN_FLAG
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    flag.store(false, Ordering::Release);
+    let _ = SHUTDOWN_WAKE.set(wake_tx);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn console_handler(_ctrl_type: u32) -> BOOL {
+            if let Some(flag) = SHUTDOWN_FLAG.get() {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(tx) = SHUTDOWN_WAKE.get() {
+                // Non-blocking wakeup ensures `recv_timeout` exits immediately on Ctrl+C / Close.
+                let _ = tx.try_send(PlatformEvent::ShutdownRequested);
+            }
+            BOOL(1)
+        }
+
+        // SAFETY: `console_handler` has the exact `PHANDLER_ROUTINE` ABI and uses only
+        // lock-free atomic store + non-blocking `SyncSender::try_send`.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_handler), true);
+        }
+    }
+
+    flag
+}

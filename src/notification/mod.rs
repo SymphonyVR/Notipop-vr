@@ -1,0 +1,390 @@
+pub mod filter;
+pub mod queue;
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub use filter::{DropReason, FilterDecision, NotificationFilter, PermissionState};
+pub use queue::{ActiveNotification, EnqueueOutcome, NotificationQueue, QueueEvent, QueueStats};
+
+/// Platform-unique identifier for an OS notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NotificationId(pub u64);
+
+/// Platform-independent notification payload stored inside the bounded queue.
+///
+/// Icons are deliberately NOT stored inside each `Notification`; they live in
+/// [`IconCache`] keyed by `app_id` so repeated notifications share one buffer.
+///
+/// Privacy invariant: [`fmt::Debug`] redacts `title` and `body` to byte counts
+/// so diagnostic logs never inadvertently leak message contents.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub id: NotificationId,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: SystemTime,
+}
+
+impl fmt::Debug for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notification")
+            .field("id", &self.id)
+            .field("app_id", &self.app_id)
+            .field("app_name", &self.app_name)
+            .field("title_bytes", &self.title.len())
+            .field("body_bytes", &self.body.len())
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// Decoded application icon ready for zero-copy upload into NexaEngine's
+/// `TexturePixelMirror` (tightly packed BGRA8 bytes matching `Bgra8Unorm`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppIcon {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+    pub revision: u64,
+}
+
+impl fmt::Debug for AppIcon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppIcon")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.bgra.len())
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+impl AppIcon {
+    /// Build an `AppIcon` from tightly packed straight RGBA8 bytes, converting once
+    /// into BGRA8 so the CPU renderer mirror can adopt the `Arc<Vec<u8>>` zero-copy.
+    pub fn from_rgba8(width: u32, height: u32, rgba: &[u8], revision: u64) -> Option<Self> {
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity(expected);
+        for px in rgba.as_chunks::<4>().0 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        Some(Self {
+            width,
+            height,
+            bgra: Arc::new(bgra),
+            revision,
+        })
+    }
+
+    /// Decode an encoded image blob (PNG/JPEG/BMP/ICO) into a bounded `AppIcon`.
+    /// Oversized icons are downscaled cleanly so one application cannot bloat cache memory.
+    pub fn decode_encoded(bytes: &[u8], max_edge: u32, revision: u64) -> Option<Self> {
+        let img = image::load_from_memory(bytes).ok()?;
+        let max_edge = max_edge.max(16);
+        let resized = if img.width() > max_edge || img.height() > max_edge {
+            img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        Self::from_rgba8(rgba.width(), rgba.height(), rgba.as_raw(), revision)
+    }
+}
+
+/// Bounded LRU cache of decoded application icons keyed by `app_id`.
+///
+/// Capacity defaults to 64 icons (plan Phase 1 limit). Evicted `app_id` keys are
+/// returned so the renderer mirror can release their texture slots deterministically.
+pub struct IconCache {
+    capacity: usize,
+    next_revision: u64,
+    entries: HashMap<String, Arc<AppIcon>>,
+    lru: VecDeque<String>,
+}
+
+impl IconCache {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            next_revision: 1,
+            entries: HashMap::with_capacity(capacity),
+            lru: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Look up a cached icon and promote it to most-recently-used.
+    pub fn get(&mut self, app_id: &str) -> Option<Arc<AppIcon>> {
+        let icon = self.entries.get(app_id)?.clone();
+        self.touch_lru(app_id);
+        Some(icon)
+    }
+
+    /// Read-only lookup without mutating LRU ordering.
+    pub fn peek(&self, app_id: &str) -> Option<&Arc<AppIcon>> {
+        self.entries.get(app_id)
+    }
+
+    /// Insert or replace an application icon from encoded image bytes (PNG/JPEG/BMP/ICO).
+    /// Returns `(inserted_icon, evicted_app_id)`.
+    pub fn insert_encoded(
+        &mut self,
+        app_id: &str,
+        encoded_bytes: &[u8],
+    ) -> Option<(Arc<AppIcon>, Option<String>)> {
+        let rev = self.next_revision;
+        let icon = AppIcon::decode_encoded(encoded_bytes, 128, rev)?;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        Some(self.insert_icon(app_id, icon))
+    }
+
+    /// Insert or replace a pre-decoded `AppIcon`. Returns `(stored_icon, evicted_app_id)`.
+    pub fn insert_icon(
+        &mut self,
+        app_id: &str,
+        mut icon: AppIcon,
+    ) -> (Arc<AppIcon>, Option<String>) {
+        if icon.revision == 0 {
+            icon.revision = self.next_revision;
+            self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        }
+        let arc = Arc::new(icon);
+        if self.entries.contains_key(app_id) {
+            self.entries.insert(app_id.to_owned(), arc.clone());
+            self.touch_lru(app_id);
+            return (arc, None);
+        }
+
+        let mut evicted = None;
+        if self.entries.len() >= self.capacity
+            && let Some(oldest) = self.lru.pop_front()
+        {
+            self.entries.remove(&oldest);
+            evicted = Some(oldest);
+        }
+        let key = app_id.to_owned();
+        self.entries.insert(key.clone(), arc.clone());
+        self.lru.push_back(key);
+        (arc, evicted)
+    }
+
+    pub fn remove(&mut self, app_id: &str) -> bool {
+        if self.entries.remove(app_id).is_some() {
+            if let Some(pos) = self.lru.iter().position(|k| k == app_id) {
+                self.lru.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+
+    fn touch_lru(&mut self, app_id: &str) {
+        if let Some(pos) = self.lru.iter().position(|k| k == app_id)
+            && let Some(key) = self.lru.remove(pos)
+        {
+            self.lru.push_back(key);
+        }
+    }
+}
+
+/// Sanitize control characters and truncate `input` to at most `max_bytes` UTF-8 bytes
+/// on a valid `char` boundary. Appends `"…"` (3 bytes) when truncated if `max_bytes >= 3`.
+pub fn sanitize_and_truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut cleaned = String::with_capacity(input.len().min(max_bytes));
+    let mut prev_was_cr = false;
+    let mut truncated = false;
+
+    for ch in input.chars() {
+        let mapped = match ch {
+            '\r' => {
+                prev_was_cr = true;
+                Some('\n')
+            }
+            '\n' => {
+                if prev_was_cr {
+                    prev_was_cr = false;
+                    None
+                } else {
+                    Some('\n')
+                }
+            }
+            '\t' => {
+                prev_was_cr = false;
+                Some(' ')
+            }
+            c if c.is_control() => {
+                prev_was_cr = false;
+                None
+            }
+            // Strip Unicode bidirectional override controls (trojan-source / UI spoofing).
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
+                prev_was_cr = false;
+                None
+            }
+            c => {
+                prev_was_cr = false;
+                Some(c)
+            }
+        };
+
+        let Some(c) = mapped else {
+            continue;
+        };
+
+        let ch_len = c.len_utf8();
+        if cleaned.len() + ch_len > max_bytes {
+            truncated = true;
+            break;
+        }
+        cleaned.push(c);
+    }
+
+    let trimmed_end = cleaned.trim_end();
+    if trimmed_end.len() < cleaned.len() {
+        cleaned.truncate(trimmed_end.len());
+    }
+
+    if truncated && max_bytes >= 3 {
+        const ELLIPSIS: &str = "…";
+        while cleaned.len() + ELLIPSIS.len() > max_bytes {
+            if cleaned.pop().is_none() {
+                break;
+            }
+        }
+        let trimmed = cleaned.trim_end().len();
+        cleaned.truncate(trimmed);
+        if cleaned.len() + ELLIPSIS.len() <= max_bytes {
+            cleaned.push_str(ELLIPSIS);
+        }
+    }
+
+    cleaned
+}
+
+/// Sanitize a single-line field (app name or title) by stripping unsafe controls and
+/// collapsing whitespace/newlines into single ASCII spaces in one allocation.
+pub fn sanitize_single_line(input: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in input.chars() {
+        if matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+
+        let extra = usize::from(pending_space) + ch.len_utf8();
+        if out.len() + extra > max_bytes {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+
+    if truncated && max_bytes >= 3 {
+        const ELLIPSIS: &str = "…";
+        while out.len() + ELLIPSIS.len() > max_bytes {
+            if out.pop().is_none() {
+                break;
+            }
+        }
+        let trimmed = out.trim_end().len();
+        out.truncate(trimmed);
+        if out.len() + ELLIPSIS.len() <= max_bytes {
+            out.push_str(ELLIPSIS);
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_notification_title_and_body() {
+        let n = Notification {
+            id: NotificationId(42),
+            app_id: "com.discord".into(),
+            app_name: "Discord".into(),
+            title: "Secret Title".into(),
+            body: "Top secret message body".into(),
+            created_at: SystemTime::UNIX_EPOCH,
+        };
+        let dbg = format!("{n:?}");
+        assert!(!dbg.contains("Secret Title"));
+        assert!(!dbg.contains("Top secret message body"));
+        assert!(dbg.contains("title_bytes"));
+        assert!(dbg.contains("body_bytes"));
+    }
+
+    #[test]
+    fn utf8_truncation_respects_multibyte_boundaries() {
+        let emojis = "🚀🎉✨🔥💬"; // 20 bytes
+        let out = sanitize_and_truncate_utf8(emojis, 11);
+        assert!(out.len() <= 11);
+        assert!(out.ends_with('…'));
+        assert_eq!(out, "🚀🎉…");
+    }
+
+    #[test]
+    fn icon_cache_enforces_lru_capacity_and_evicts() {
+        let mut cache = IconCache::new(2);
+        let px = [255u8; 16]; // 2x2 RGBA8
+        let (_, ev0) = cache.insert_icon("a", AppIcon::from_rgba8(2, 2, &px, 0).unwrap());
+        let (_, ev1) = cache.insert_icon("b", AppIcon::from_rgba8(2, 2, &px, 0).unwrap());
+        assert!(ev0.is_none() && ev1.is_none());
+        // Touch "a" so "b" becomes LRU.
+        assert!(cache.get("a").is_some());
+        let (_, ev2) = cache.insert_icon("c", AppIcon::from_rgba8(2, 2, &px, 0).unwrap());
+        assert_eq!(ev2.as_deref(), Some("b"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.peek("b").is_none());
+    }
+}
