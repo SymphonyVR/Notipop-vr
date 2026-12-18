@@ -7,7 +7,12 @@ This directory contains a minimal, verbatim snapshot of the **NexaEngine Embedde
 - `crates/nexa-render-core` — backend-neutral semantic render ABI (`MIT OR Apache-2.0`)
 - `crates/nexa-render-cpu` — CPU (`softbuffer`) rasterization backend with `PreparedText` scratch-buffer reuse (`MIT OR Apache-2.0`)
 - `crates/nexa-font` — canonical `cosmic-text` `FontSystem` global (`MIT OR Apache-2.0`)
-- `assets/fonts/NotoSansJP-VariableFont_wght.ttf` — embedded fallback font (`SIL Open Font License 1.1`, see `OFL-NotoSansJP.txt`)
+- `assets/fonts/NotoSansJP-VariableFont_wght.ttf` — embedded fallback font (`SIL Open Font License 1.1`, see `assets/fonts/OFL-NotoSansJP.txt`; ship `OFL-NotoSansJP.txt` alongside release binaries)
+
+## Licenses
+
+- `LICENSE-MIT` and `LICENSE-APACHE` (verbatim from upstream `NexaEngine`)
+- `assets/fonts/OFL-NotoSansJP.txt` (`SIL Open Font License 1.1`)
 
 ## Pinned origin
 
