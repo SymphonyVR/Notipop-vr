@@ -482,9 +482,13 @@ impl EmbeddedNotificationRenderer {
             world_order_dirty = true;
         }
 
-        // 2. Bind cached app icon texture (zero-copy Arc adoption) or fallback monogram.
+        // 2. Bind cached notification/app icon texture (zero-copy Arc adoption) or fallback monogram.
         if let Some(icon) = icon {
-            let handle = self.ensure_icon_texture(&notification.app_id, icon);
+            let texture_key = notification
+                .icon_key
+                .as_deref()
+                .unwrap_or(&notification.app_id);
+            let handle = self.ensure_icon_texture(texture_key, icon);
             if !self.icon_image_visible {
                 self.world.update_node(
                     self.icon_image_node,
@@ -1393,6 +1397,7 @@ mod tests {
             title: "Alex".into(),
             body: "Are you joining us in VR tonight?".into(),
             created_at: SystemTime::now(),
+            icon_key: None,
         };
 
         let bytes = renderer.render_notification(&n, None, SystemTime::now());
@@ -1490,6 +1495,7 @@ mod tests {
             title: "Alex".into(),
             body: "CAS alpha preservation check".into(),
             created_at: SystemTime::now(),
+            icon_key: None,
         };
         let rgba = r_cas.render_notification(&n, None, SystemTime::now());
         assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);

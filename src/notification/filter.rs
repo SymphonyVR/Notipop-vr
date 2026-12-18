@@ -194,6 +194,7 @@ mod tests {
             title: title.into(),
             body: body.into(),
             created_at: SystemTime::UNIX_EPOCH,
+            icon_key: None,
         }
     }
 

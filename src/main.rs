@@ -7,7 +7,10 @@ use vr_notifications::app::NotificationApp;
 use vr_notifications::config::AppConfig;
 use vr_notifications::notification::{AppIcon, Notification, NotificationId};
 use vr_notifications::platform::PlatformEvent;
-use vr_notifications::ui::EmbeddedNotificationRenderer;
+use vr_notifications::ui::{
+    DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState,
+    EmbeddedNotificationRenderer,
+};
 use vr_notifications::vr::{HeadlessPresenter, VrPresenter};
 
 fn main() {
@@ -17,9 +20,18 @@ fn main() {
     }
 }
 
+fn default_config_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("vr-notifications.ron");
+    }
+    PathBuf::from("vr-notifications.ron")
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut config_path = PathBuf::from("vr-notifications.ron");
+    let mut config_path = default_config_path();
     let mut mode = Mode::Daemon;
     let mut identity_relaunched = false;
 
@@ -56,6 +68,13 @@ fn run() -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "--render-preview requires an output PNG path".to_owned())?;
                 mode = Mode::RenderPreview(PathBuf::from(path));
+            }
+            "--render-dashboard-preview" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    "--render-dashboard-preview requires an output PNG path".to_owned()
+                })?;
+                mode = Mode::RenderDashboardPreview(PathBuf::from(path));
             }
             "--probe-windows" => {
                 mode = Mode::ProbeWindows;
@@ -99,6 +118,7 @@ fn run() -> Result<(), String> {
     match mode {
         Mode::WriteDefaultConfig(_) | Mode::UnregisterIdentity => unreachable!(),
         Mode::RenderPreview(path) => run_render_preview(&config, &path),
+        Mode::RenderDashboardPreview(path) => run_render_dashboard_preview(&config, &path),
         Mode::ProbeWindows => {
             if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
                 return Ok(());
@@ -111,13 +131,13 @@ fn run() -> Result<(), String> {
             if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
                 return Ok(());
             }
-            run_daemon_headless(config)
+            run_daemon_headless(config, config_path)
         }
         Mode::Daemon => {
             if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
                 return Ok(());
             }
-            run_daemon_steamvr(config)
+            run_daemon_steamvr(config, config_path)
         }
     }
 }
@@ -128,6 +148,7 @@ enum Mode {
     ProbeWindows,
     ProbeSteamVr,
     RenderPreview(PathBuf),
+    RenderDashboardPreview(PathBuf),
     WriteDefaultConfig(PathBuf),
     SetAutostart(bool),
     UnregisterIdentity,
@@ -141,9 +162,10 @@ fn print_help() {
            vr-notifications [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --config <PATH>                  Load RON config (default: vr-notifications.ron)\n\
+           --config <PATH>                  Load/save RON config (default: <exe_dir>/vr-notifications.ron)\n\
            --write-default-config <PATH>    Write default RON config and exit\n\
            --render-preview <OUT.png>       Render sample notification card via NexaEngine CPU\n\
+           --render-dashboard-preview <PNG> Render SteamVR dashboard settings panel preview PNG\n\
            --probe-windows                  Phase 0 probe: verify Windows Package Identity & WinRT listener\n\
            --probe-steamvr                  Phase 0/3 probe: submit rendered card to SteamVR overlay\n\
            --dry-run                        Run Windows listener without SteamVR (headless presenter)\n\
@@ -162,24 +184,29 @@ fn sample_notification() -> (Notification, AppIcon) {
         title: "Alex".into(),
         body: "Are you joining us in VR tonight? Room opens in 5 minutes.".into(),
         created_at: SystemTime::now(),
+        icon_key: None,
     };
-    // Synthesize a crisp 64x64 rounded badge icon so preview validates image blitting too.
-    let size = 64u32;
+    // Synthesize a crisp 192x192 rounded avatar/badge icon matching the enlarged VR icon box.
+    let size = 192u32;
+    let center = (size as f32) * 0.5 - 0.5;
+    let radius = (size as f32) * 0.46;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
-            let dx = x as f32 - 31.5;
-            let dy = y as f32 - 31.5;
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
             let dist = dx.hypot(dy);
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
             let off = ((y * size + x) * 4) as usize;
-            if dist <= 28.0 {
-                // Soft blurple disc with a white inner chat glyph bar.
-                let in_glyph = (18..46).contains(&x) && (22..38).contains(&y);
-                let in_tail = (22..30).contains(&x) && (38..44).contains(&y);
+            if cov > 0.0 {
+                let a = (cov * 255.0 + 0.5) as u8;
+                // Soft blurple disc with a crisp white inner chat glyph bar.
+                let in_glyph = (54..138).contains(&x) && (66..114).contains(&y);
+                let in_tail = (66..90).contains(&x) && (114..132).contains(&y);
                 if in_glyph || in_tail {
-                    rgba[off..off + 4].copy_from_slice(&[248, 250, 252, 255]);
+                    rgba[off..off + 4].copy_from_slice(&[248, 250, 252, a]);
                 } else {
-                    rgba[off..off + 4].copy_from_slice(&[88, 101, 242, 255]);
+                    rgba[off..off + 4].copy_from_slice(&[88, 101, 242, a]);
                 }
             }
         }
@@ -209,6 +236,31 @@ fn run_render_preview(config: &AppConfig, path: &Path) -> Result<(), String> {
         path.display(),
         cold_ms,
         warm_ms
+    );
+    Ok(())
+}
+
+fn run_render_dashboard_preview(config: &AppConfig, path: &Path) -> Result<(), String> {
+    let mut state = DashboardState::new(config);
+    state.on_enter_tab();
+    let mut renderer = DashboardRenderer::new();
+    let t0 = Instant::now();
+    let bytes = renderer.render(
+        &state,
+        config,
+        config,
+        (config.overlay.width_px, config.overlay.height_px),
+    );
+    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let payload_len = bytes.len();
+    renderer.save_preview_png(path)?;
+    println!(
+        "Rendered dashboard {}x{} RGBA8 ({} bytes) preview to {} ({:.2} ms)",
+        DASHBOARD_WIDTH,
+        DASHBOARD_HEIGHT,
+        payload_len,
+        path.display(),
+        render_ms
     );
     Ok(())
 }
@@ -425,27 +477,32 @@ fn run_set_autostart(config: &AppConfig, enable: bool) -> Result<(), String> {
     }
 }
 
-fn run_daemon_headless(config: AppConfig) -> Result<(), String> {
+fn run_daemon_headless(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
     let presenter = HeadlessPresenter::new_connected();
-    run_daemon_with_presenter(config, presenter)
+    run_daemon_with_presenter(config, config_path, presenter)
 }
 
-fn run_daemon_steamvr(config: AppConfig) -> Result<(), String> {
+fn run_daemon_steamvr(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
     #[cfg(feature = "steamvr")]
     {
         let presenter = vr_notifications::vr::steamvr::SteamVrOverlay::new();
-        run_daemon_with_presenter(config, presenter)
+        run_daemon_with_presenter(config, config_path, presenter)
     }
     #[cfg(not(feature = "steamvr"))]
     {
-        run_daemon_headless(config)
+        run_daemon_headless(config, config_path)
     }
 }
 
-fn run_daemon_with_presenter<P: VrPresenter>(config: AppConfig, presenter: P) -> Result<(), String> {
+fn run_daemon_with_presenter<P: VrPresenter>(
+    config: AppConfig,
+    config_path: PathBuf,
+    presenter: P,
+) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(256);
     let stop = install_shutdown_signal(tx.clone());
     let mut app = NotificationApp::new(config, presenter, Instant::now());
+    app.set_config_path(config_path);
 
     #[cfg(target_os = "windows")]
     let _listener = vr_notifications::platform::windows::WindowsNotificationListener::start(

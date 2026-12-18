@@ -86,16 +86,16 @@ impl CardLayout {
         };
 
         let icon_gap_left = px(20.0).min(card_w / 12);
-        let icon_max_w = card_w / 5;
-        let icon_max_h = card_h.saturating_sub(px(40.0).min(card_h / 3));
-        let icon_box_size = px(120.0).min(icon_max_w).min(icon_max_h).max(24);
+        let icon_max_w = card_w / 4;
+        let icon_max_h = card_h.saturating_sub(px(36.0).min(card_h / 3));
+        let icon_box_size = px(184.0).min(icon_max_w).min(icon_max_h).max(24);
         let icon_box = PixelRect {
             x: accent_bar.x + accent_bar.w + icon_gap_left,
             y: card_y + (card_h.saturating_sub(icon_box_size)) / 2,
             w: icon_box_size,
             h: icon_box_size,
         };
-        let icon_inset = px(12.0).min(icon_box_size / 6);
+        let icon_inset = px(6.0).min(icon_box_size / 12);
         let icon_image = PixelRect {
             x: icon_box.x + icon_inset,
             y: icon_box.y + icon_inset,
@@ -104,7 +104,7 @@ impl CardLayout {
         };
 
         let text_gap_left = px(24.0).min(card_w / 12);
-        let right_pad = px(28.0).min(card_w / 10);
+        let right_pad = px(24.0).min(card_w / 10);
         let text_x = (icon_box.x + icon_box.w + text_gap_left).min(card_x + card_w - 16);
         let text_w = (card_x + card_w)
             .saturating_sub(text_x)
@@ -172,9 +172,9 @@ impl CardLayout {
         let font_body = (42.0 * s * text_scale)
             .min(body_h as f32 * 0.92)
             .clamp(11.0, 108.0);
-        let font_monogram = (54.0 * s)
-            .min(icon_box_size as f32 * 0.54)
-            .clamp(14.0, 128.0);
+        let font_monogram = (88.0 * s)
+            .min(icon_box_size as f32 * 0.56)
+            .clamp(14.0, 144.0);
 
         // Conservative visual cell capacities so wide proportional glyphs ('W', 'M', CJK)
         // stay cleanly inside each column without bleeding into neighbors or card borders.
@@ -619,6 +619,11 @@ mod tests {
         assert!(
             body_deg >= 1.0,
             "body angular height {body_deg:.2}° below 1.0° VR accessibility target"
+        );
+        assert!(
+            layout.icon_image.w >= 160 && layout.icon_image.h >= 160,
+            "default icon image rect {:?} is too small for comfortable VR recognition",
+            layout.icon_image
         );
     }
 }

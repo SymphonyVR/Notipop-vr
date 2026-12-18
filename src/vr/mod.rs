@@ -13,6 +13,18 @@ pub enum VrRuntimeStatus {
     QuitRequested,
 }
 
+/// Platform-independent pointer and visibility events emitted by the SteamVR dashboard tab.
+/// Coordinates are normalized to top-down pixels (`0..width`, `0..height`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DashboardEvent {
+    Shown,
+    Hidden,
+    PointerMove { x: f32, y: f32 },
+    PointerDown { x: f32, y: f32 },
+    PointerUp { x: f32, y: f32 },
+    PointerLeave,
+}
+
 /// Errors returned by VR overlay presentation backends.
 #[derive(Debug, Clone)]
 pub enum VrError {
@@ -50,6 +62,31 @@ pub trait VrPresenter {
     fn set_alpha(&mut self, alpha: f32) -> Result<(), VrError>;
     fn show(&mut self) -> Result<(), VrError>;
     fn hide(&mut self) -> Result<(), VrError>;
+    /// Whether the SteamVR system dashboard is currently open (any tab).
+    fn is_dashboard_visible(&self) -> bool {
+        false
+    }
+    /// Whether our specific settings tab is currently the active foreground dashboard tab.
+    fn is_dashboard_tab_active(&self) -> bool {
+        false
+    }
+    /// Drain pending dashboard tab input/visibility events into `out` (reusing allocation).
+    fn poll_dashboard_events(&mut self, _out: &mut Vec<DashboardEvent>) {}
+    /// Upload a freshly rendered RGBA8 frame for the settings dashboard tab.
+    fn submit_dashboard_rgba8(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<(), VrError> {
+        Ok(())
+    }
+    /// Release the compositor texture backing the settings dashboard tab while inactive.
+    fn clear_dashboard_texture(&mut self) {}
+    /// Control whether the notification preview overlay stays visible inside the SteamVR dashboard.
+    fn set_visible_in_dashboard(&mut self, _visible: bool) -> Result<(), VrError> {
+        Ok(())
+    }
     fn shutdown(&mut self);
 }
 
@@ -63,11 +100,21 @@ pub struct HeadlessPresenter {
     pub alpha_update_count: u64,
     pub show_count: u64,
     pub hide_count: u64,
+    pub configure_count: u64,
+    pub last_configured_overlay: Option<OverlayConfig>,
     pub last_dimensions: (u32, u32),
     pub last_payload_bytes: usize,
     pub fail_next_submit: bool,
     pub simulate_quit: bool,
     pub simulated_hmd_resolution: Option<(u32, u32)>,
+    pub dashboard_visible: bool,
+    pub dashboard_tab_active: bool,
+    pub dashboard_events: Vec<DashboardEvent>,
+    pub dashboard_submit_count: u64,
+    pub dashboard_clear_count: u64,
+    pub last_dashboard_dimensions: (u32, u32),
+    pub last_dashboard_payload_bytes: usize,
+    pub visible_in_dashboard: bool,
 }
 
 impl HeadlessPresenter {
@@ -109,6 +156,8 @@ impl VrPresenter for HeadlessPresenter {
             return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
         }
         self.current_alpha = config.opacity;
+        self.configure_count += 1;
+        self.last_configured_overlay = Some(config.clone());
         Ok(())
     }
 
@@ -168,9 +217,61 @@ impl VrPresenter for HeadlessPresenter {
         Ok(())
     }
 
+    fn is_dashboard_visible(&self) -> bool {
+        self.connected && self.dashboard_visible
+    }
+
+    fn is_dashboard_tab_active(&self) -> bool {
+        self.connected && self.dashboard_visible && self.dashboard_tab_active
+    }
+
+    fn poll_dashboard_events(&mut self, out: &mut Vec<DashboardEvent>) {
+        out.clear();
+        if self.connected && !self.dashboard_events.is_empty() {
+            out.append(&mut self.dashboard_events);
+        }
+    }
+
+    fn submit_dashboard_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(VrError::InvalidPayload("dashboard dimensions overflow"))?;
+        if rgba.len() != expected {
+            return Err(VrError::InvalidPayload("dashboard RGBA8 length mismatch"));
+        }
+        self.dashboard_submit_count += 1;
+        self.last_dashboard_dimensions = (width, height);
+        self.last_dashboard_payload_bytes = rgba.len();
+        Ok(())
+    }
+
+    fn clear_dashboard_texture(&mut self) {
+        self.dashboard_clear_count += 1;
+    }
+
+    fn set_visible_in_dashboard(&mut self, visible: bool) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.visible_in_dashboard = visible;
+        Ok(())
+    }
+
     fn shutdown(&mut self) {
         self.connected = false;
         self.visible = false;
+        self.dashboard_visible = false;
+        self.dashboard_tab_active = false;
+        self.visible_in_dashboard = false;
     }
 }
 

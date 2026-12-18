@@ -1,21 +1,27 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, PrivacyMode};
 use crate::notification::{
-    EnqueueOutcome, FilterDecision, IconCache, NotificationFilter, NotificationId,
-    NotificationQueue, PermissionState, QueueEvent, QueueStats,
+    AppIcon, EnqueueOutcome, FilterDecision, IconCache, Notification, NotificationFilter,
+    NotificationId, NotificationQueue, PermissionState, QueueEvent, QueueStats,
 };
 use crate::platform::PlatformEvent;
-use crate::scheduler::{FadeAction, ReactiveScheduler};
-use crate::ui::{EmbeddedNotificationRenderer, RenderFrameStats};
-use crate::vr::{VrPresenter, VrRuntimeStatus};
+use crate::scheduler::{DashboardMode, FadeAction, ReactiveScheduler};
+use crate::ui::{
+    DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState,
+    EmbeddedNotificationRenderer, PersistenceStatus, RenderFrameStats,
+};
+use crate::vr::{DashboardEvent, VrPresenter, VrRuntimeStatus};
 
 /// End-to-end event-driven VR notification controller parameterized statically over `P: VrPresenter`.
 pub struct NotificationApp<P: VrPresenter> {
     config: AppConfig,
+    saved_config: AppConfig,
+    config_path: PathBuf,
     filter: NotificationFilter,
     queue: NotificationQueue,
     icons: IconCache,
@@ -23,6 +29,14 @@ pub struct NotificationApp<P: VrPresenter> {
     renderer: EmbeddedNotificationRenderer,
     presenter: P,
     scheduler: ReactiveScheduler,
+    dashboard_state: DashboardState,
+    /// Lazily allocated ONLY while the SteamVR Dashboard tab is focused (0 B when inactive).
+    dashboard_renderer: Option<DashboardRenderer>,
+    dashboard_events: Vec<DashboardEvent>,
+    /// Lazily cached preview notification & badge icon (reserved key, dropped on tab exit).
+    preview_cache: Option<(Notification, AppIcon)>,
+    preview_card_visible: bool,
+    preview_renderer_dirty: bool,
     overlay_dirty: bool,
     overlay_visible: bool,
     reconnect_count: u64,
@@ -50,8 +64,13 @@ impl<P: VrPresenter> NotificationApp<P> {
             EmbeddedNotificationRenderer::new(&config.overlay)
         };
 
+        let saved_config = config.clone();
+        let dashboard_state = DashboardState::new(&config);
+
         Self {
             config,
+            saved_config,
+            config_path: PathBuf::from("vr-notifications.ron"),
             filter,
             queue,
             icons,
@@ -59,10 +78,37 @@ impl<P: VrPresenter> NotificationApp<P> {
             renderer,
             presenter,
             scheduler,
+            dashboard_state,
+            dashboard_renderer: None,
+            dashboard_events: Vec::with_capacity(64),
+            preview_cache: None,
+            preview_card_visible: false,
+            preview_renderer_dirty: false,
             overlay_dirty: false,
             overlay_visible: false,
             reconnect_count: 0,
         }
+    }
+
+    /// Set the exact RON file path used when the user explicitly clicks **Save** in SteamVR.
+    pub fn set_config_path(&mut self, path: PathBuf) {
+        self.config_path = path;
+    }
+
+    pub fn saved_config(&self) -> &AppConfig {
+        &self.saved_config
+    }
+
+    pub fn dashboard_renderer_allocated(&self) -> bool {
+        self.dashboard_renderer.is_some()
+    }
+
+    pub fn dashboard_status(&self) -> PersistenceStatus {
+        self.dashboard_state.status(&self.config, &self.saved_config)
+    }
+
+    pub fn dashboard_state(&self) -> &DashboardState {
+        &self.dashboard_state
     }
 
     fn sync_renderer_to_hmd(&mut self) {
@@ -150,27 +196,58 @@ impl<P: VrPresenter> NotificationApp<P> {
         }
 
         match event {
-            PlatformEvent::NotificationArrived {
-                notification,
-                icon_bytes,
-            } => {
+            PlatformEvent::NotificationArrived { notification, icon } => {
                 // Filter and sanitize BEFORE decoding untrusted icon bytes so blocked/DND/paused
                 // notifications cannot waste CPU or evict cached icons of allowed apps.
                 match self.filter.evaluate(notification, now) {
                     FilterDecision::Drop(_) => {}
-                    FilterDecision::Accept(clean) => {
-                        if let Some(bytes) = icon_bytes
-                            && let Some((_, evicted)) =
-                                self.icons.insert_encoded(&clean.app_id, &bytes)
-                        {
-                            if let Ok(mut guard) = self.cached_icon_apps.lock() {
-                                if let Some(ref evicted_app) = evicted {
-                                    guard.remove(evicted_app);
+                    FilterDecision::Accept(mut clean) => {
+                        if let Some(img) = icon {
+                            // Under full privacy masking (`HideTitleAndBody`), suppress per-notification
+                            // custom images (e.g. sender PFPs) so avatar art cannot reveal sender identity.
+                            let suppress_custom = img.custom_key.is_some()
+                                && self.filter.privacy_mode() == PrivacyMode::HideTitleAndBody;
+                            if !suppress_custom {
+                                let is_app_logo = img.custom_key.is_none();
+                                let key_ref = img
+                                    .custom_key
+                                    .as_deref()
+                                    .unwrap_or(&clean.app_id);
+
+                                // Skip redundant image decoding when this content key is already cached
+                                // (zero String alloc and zero discarded Arc clone on cache hit).
+                                let decoded_ok = if self.icons.peek(key_ref).is_some() {
+                                    true
+                                } else if let Some((_, evicted)) = self
+                                    .icons
+                                    .insert_encoded_with_options(
+                                        key_ref,
+                                        &img.bytes,
+                                        img.circle_crop,
+                                    )
+                                {
+                                    if let Ok(mut guard) = self.cached_icon_apps.lock() {
+                                        if let Some(ref evicted_key) = evicted {
+                                            guard.remove(evicted_key);
+                                        }
+                                        if is_app_logo {
+                                            guard.insert(clean.app_id.clone());
+                                        }
+                                    }
+                                    if let Some(evicted_key) = evicted {
+                                        self.renderer.evict_icon(&evicted_key);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
+
+                                if decoded_ok
+                                    && !is_app_logo
+                                    && let Some(key) = img.custom_key
+                                {
+                                    clean.icon_key = Some(key);
                                 }
-                                guard.insert(clean.app_id.clone());
-                            }
-                            if let Some(evicted_app) = evicted {
-                                self.renderer.evict_icon(&evicted_app);
                             }
                         }
                         match self.queue.enqueue(clean, now) {
@@ -206,21 +283,32 @@ impl<P: VrPresenter> NotificationApp<P> {
     /// Performs zero renders and zero texture uploads when idle or while a card is static.
     pub fn tick(&mut self, now: Instant, now_system: SystemTime) {
         // 1. Bounded SteamVR runtime health / reconnect check.
-        if self.scheduler.health_check_due(now) {
+        let health_due = self.scheduler.health_check_due(now);
+        if health_due {
             self.check_vr_health(now, now_system);
         }
 
+        // 1b. Adaptive SteamVR Dashboard settings tab lifecycle (0 B RAM when inactive).
+        if self.presenter.is_connected()
+            && (health_due || self.scheduler.dashboard_poll_due(now))
+        {
+            self.sync_dashboard(now, now_system);
+        }
+
         // 2. Advance opacity fade (alpha-only, never re-renders pixels).
-        let expires_at = self.queue.next_deadline();
-        match self.scheduler.step_fade(now, expires_at) {
-            FadeAction::None => {}
-            FadeAction::SetAlpha(alpha) => {
-                if self.presenter.is_connected() && self.presenter.set_alpha(alpha).is_err() {
-                    self.handle_presenter_disconnect(now);
+        // Skip fade-out while displaying the static dashboard preview card.
+        if !self.preview_card_visible || self.queue.active().is_some() {
+            let expires_at = self.queue.next_deadline();
+            match self.scheduler.step_fade(now, expires_at) {
+                FadeAction::None => {}
+                FadeAction::SetAlpha(alpha) => {
+                    if self.presenter.is_connected() && self.presenter.set_alpha(alpha).is_err() {
+                        self.handle_presenter_disconnect(now);
+                    }
                 }
-            }
-            FadeAction::HideComplete => {
-                self.hide_overlay();
+                FadeAction::HideComplete => {
+                    self.hide_overlay();
+                }
             }
         }
 
@@ -276,9 +364,18 @@ impl<P: VrPresenter> NotificationApp<P> {
     }
 
     pub fn shutdown(&mut self) {
+        self.dashboard_renderer = None;
+        self.preview_cache = None;
+        self.renderer.evict_icon("nexavr.notifications.preview");
+        self.dashboard_state.on_leave_tab();
+        self.preview_card_visible = false;
+        self.preview_renderer_dirty = false;
         self.overlay_dirty = false;
         self.overlay_visible = false;
         self.scheduler.force_hidden();
+        self.scheduler
+            .set_dashboard_mode(DashboardMode::Closed, Instant::now());
+        self.presenter.clear_dashboard_texture();
         self.presenter.shutdown();
     }
 
@@ -320,8 +417,26 @@ impl<P: VrPresenter> NotificationApp<P> {
             return;
         }
 
+        // Restore active overlay geometry/renderer before presenting a real notification so
+        // unapplied `staged` preview tweaks can never leak into real notifications.
+        if self.preview_card_visible || self.preview_renderer_dirty {
+            let _ = self.presenter.configure_overlay(&self.config.overlay);
+            if self.preview_renderer_dirty {
+                reconfigure_renderer_for_overlay(
+                    &mut self.renderer,
+                    &self.presenter,
+                    &self.config.overlay,
+                );
+                self.preview_renderer_dirty = false;
+            }
+        }
+
         let notif = &active.notification;
-        let icon = self.icons.get(&notif.app_id);
+        let icon = notif
+            .icon_key
+            .as_deref()
+            .and_then(|key| self.icons.get(key))
+            .or_else(|| self.icons.get(&notif.app_id));
         let (w, h) = self.renderer.dimensions();
         let rgba = self
             .renderer
@@ -333,6 +448,7 @@ impl<P: VrPresenter> NotificationApp<P> {
             return;
         }
 
+        self.preview_card_visible = false;
         let initial_alpha = self.scheduler.begin_show(now);
         if self.presenter.set_alpha(initial_alpha).is_err() || self.presenter.show().is_err() {
             self.handle_presenter_disconnect(now);
@@ -341,6 +457,290 @@ impl<P: VrPresenter> NotificationApp<P> {
         }
         self.overlay_visible = true;
         self.overlay_dirty = false;
+    }
+
+    fn sync_dashboard(&mut self, now: Instant, now_system: SystemTime) {
+        let dash_visible = self.presenter.is_dashboard_visible();
+        let tab_active = dash_visible && self.presenter.is_dashboard_tab_active();
+
+        if tab_active {
+            if !self.dashboard_state.active {
+                self.enter_dashboard_mode(now, now_system);
+            } else {
+                self.drain_and_apply_dashboard_events(now, now_system);
+            }
+            if self.dashboard_state.active {
+                self.scheduler.set_dashboard_mode(DashboardMode::TabActive, now);
+            }
+        } else {
+            if self.dashboard_state.active {
+                self.leave_dashboard_mode(now, now_system);
+            }
+            let next_mode = if dash_visible {
+                DashboardMode::OpenInactive
+            } else {
+                DashboardMode::Closed
+            };
+            self.scheduler.set_dashboard_mode(next_mode, now);
+        }
+    }
+
+    fn enter_dashboard_mode(&mut self, now: Instant, now_system: SystemTime) {
+        // Discard any stale events queued while inactive (e.g. a leftover Hidden/click).
+        self.presenter
+            .poll_dashboard_events(&mut self.dashboard_events);
+        self.dashboard_events.clear();
+
+        self.dashboard_state.on_enter_tab();
+        self.dashboard_renderer = Some(DashboardRenderer::new());
+        let _ = self.presenter.set_visible_in_dashboard(true);
+
+        // Only apply staged preview transform/renderer when no real notification is active
+        // so unapplied edits never hijack or disrupt an active real notification fade/render.
+        if self.queue.active().is_none() {
+            let _ = self
+                .presenter
+                .configure_overlay(&self.dashboard_state.staged.overlay);
+            if self.dashboard_state.preview_enabled {
+                reconfigure_renderer_for_overlay(
+                    &mut self.renderer,
+                    &self.presenter,
+                    &self.dashboard_state.staged.overlay,
+                );
+                self.preview_renderer_dirty = true;
+                self.show_preview_card(now, now_system);
+            }
+        }
+        self.render_and_submit_dashboard(now);
+    }
+
+    fn leave_dashboard_mode(&mut self, _now: Instant, _now_system: SystemTime) {
+        // Explicit Apply/Save design: ZERO disk writes when closing/switching away!
+        // Drain any stale events left on the dashboard queue.
+        self.presenter
+            .poll_dashboard_events(&mut self.dashboard_events);
+        self.dashboard_events.clear();
+
+        self.dashboard_state.on_leave_tab();
+        self.dashboard_renderer = None;
+        self.preview_cache = None;
+        self.renderer.evict_icon("nexavr.notifications.preview");
+        self.presenter.clear_dashboard_texture();
+        let _ = self.presenter.set_visible_in_dashboard(false);
+
+        // Revert live overlay transform & renderer ONCE back to `active` so unapplied `staged`
+        // tweaks never leak into real in-game notifications.
+        let _ = self.presenter.configure_overlay(&self.config.overlay);
+        if self.preview_renderer_dirty {
+            reconfigure_renderer_for_overlay(
+                &mut self.renderer,
+                &self.presenter,
+                &self.config.overlay,
+            );
+            self.preview_renderer_dirty = false;
+            if self.queue.active().is_some() {
+                self.overlay_dirty = true;
+            }
+        }
+        if self.preview_card_visible && self.queue.active().is_none() {
+            self.preview_card_visible = false;
+            self.hide_overlay();
+        }
+    }
+
+    fn drain_and_apply_dashboard_events(&mut self, now: Instant, now_system: SystemTime) {
+        self.presenter
+            .poll_dashboard_events(&mut self.dashboard_events);
+        if self.dashboard_events.is_empty() {
+            return;
+        }
+
+        let mut preview_xform_changed = false;
+        let mut preview_visual_changed = false;
+        let mut preview_toggled = false;
+        let mut hmd_resize_pending = false;
+        let mut should_render_dashboard = false;
+        let mut hidden_seen = false;
+        let count = self.dashboard_events.len();
+
+        // Execute state-committing actions (Revert / Apply / Save) in exact arrival order
+        // so batches like `[Save, Revert]` or `[Apply, Slider]` never reorder user intent.
+        for idx in 0..count {
+            let ev = self.dashboard_events[idx];
+            if matches!(ev, DashboardEvent::Hidden) {
+                hidden_seen = true;
+                break;
+            }
+            let act = self.dashboard_state.handle_event(ev);
+            preview_xform_changed |= act.preview_xform_changed;
+            preview_visual_changed |= act.preview_visual_changed;
+            preview_toggled |= act.preview_toggled;
+            hmd_resize_pending |= act.hmd_resize_pending;
+            should_render_dashboard |= act.should_render_dashboard;
+
+            if act.revert_requested {
+                self.dashboard_state.staged = self.saved_config.clone();
+                preview_xform_changed = true;
+                preview_visual_changed = true;
+                hmd_resize_pending = self.dashboard_state.staged.overlay.auto_match_hmd_ppd;
+                should_render_dashboard = true;
+            }
+            if act.apply_requested || act.save_requested {
+                self.apply_staged_config(now);
+                if act.save_requested {
+                    match self.config.save(&self.config_path) {
+                        Ok(()) => {
+                            self.saved_config = self.config.clone();
+                            self.dashboard_state.last_save_error = false;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "warning: failed to save config to {}: {err}",
+                                self.config_path.display()
+                            );
+                            self.dashboard_state.last_save_error = true;
+                        }
+                    }
+                }
+                should_render_dashboard = true;
+            }
+        }
+        self.dashboard_events.clear();
+
+        // Execute any committed Apply/Save/Revert actions before handling Hidden in the same batch.
+        if hidden_seen {
+            self.leave_dashboard_mode(now, now_system);
+            self.scheduler
+                .set_dashboard_mode(DashboardMode::OpenInactive, now);
+            return;
+        }
+
+        let real_active = self.queue.active().is_some();
+        let mut preview_drawn = false;
+        if preview_toggled {
+            if self.dashboard_state.preview_enabled {
+                if !real_active {
+                    let _ = self
+                        .presenter
+                        .configure_overlay(&self.dashboard_state.staged.overlay);
+                    reconfigure_renderer_for_overlay(
+                        &mut self.renderer,
+                        &self.presenter,
+                        &self.dashboard_state.staged.overlay,
+                    );
+                    self.preview_renderer_dirty = true;
+                    self.show_preview_card(now, now_system);
+                    preview_drawn = true;
+                }
+            } else if self.preview_card_visible && !real_active {
+                self.preview_card_visible = false;
+                self.hide_overlay();
+            }
+        }
+
+        if !real_active && self.dashboard_state.preview_enabled {
+            if preview_xform_changed && !preview_drawn {
+                let _ = self
+                    .presenter
+                    .configure_overlay(&self.dashboard_state.staged.overlay);
+            }
+            if (preview_visual_changed || hmd_resize_pending) && !preview_drawn {
+                let prev_dims = self.renderer.dimensions();
+                reconfigure_renderer_for_overlay(
+                    &mut self.renderer,
+                    &self.presenter,
+                    &self.dashboard_state.staged.overlay,
+                );
+                let dims_changed = self.renderer.dimensions() != prev_dims;
+                if preview_visual_changed || dims_changed {
+                    self.preview_renderer_dirty = true;
+                    self.show_preview_card(now, now_system);
+                }
+            }
+        }
+
+        if should_render_dashboard {
+            self.render_and_submit_dashboard(now);
+        }
+    }
+
+    fn apply_staged_config(&mut self, _now: Instant) {
+        self.config = self.dashboard_state.staged.clone().validated();
+        self.dashboard_state.staged = self.config.clone();
+        self.filter
+            .update_config(self.config.filter.clone(), &self.config.behavior);
+        self.queue.update_config(&self.config.behavior);
+        self.scheduler
+            .update_config(&self.config.overlay, &self.config.behavior);
+        reconfigure_renderer_for_overlay(
+            &mut self.renderer,
+            &self.presenter,
+            &self.config.overlay,
+        );
+        self.preview_renderer_dirty = false;
+        let _ = self.presenter.configure_overlay(&self.config.overlay);
+        if self.queue.active().is_some() {
+            self.overlay_dirty = true;
+        }
+    }
+
+    fn render_and_submit_dashboard(&mut self, now: Instant) {
+        let Some(ref mut dash) = self.dashboard_renderer else {
+            return;
+        };
+        let _ = self.dashboard_state.take_needs_render();
+        let staged_ov = &self.dashboard_state.staged.overlay;
+        let target_res = if staged_ov.auto_match_hmd_ppd {
+            self.presenter
+                .recommended_overlay_resolution(staged_ov)
+                .unwrap_or((staged_ov.width_px, staged_ov.height_px))
+        } else {
+            (staged_ov.width_px, staged_ov.height_px)
+        };
+        let rgba = dash.render(
+            &self.dashboard_state,
+            &self.config,
+            &self.saved_config,
+            target_res,
+        );
+        if self
+            .presenter
+            .submit_dashboard_rgba8(DASHBOARD_WIDTH, DASHBOARD_HEIGHT, rgba)
+            .is_err()
+        {
+            self.handle_presenter_disconnect(now);
+        }
+    }
+
+    fn show_preview_card(&mut self, now: Instant, now_system: SystemTime) {
+        let (preview, icon) = self.preview_cache.get_or_insert_with(|| {
+            (
+                Notification {
+                    id: NotificationId(0),
+                    app_id: "nexavr.notifications.preview".into(),
+                    app_name: "Preview".into(),
+                    title: "Preview Card".into(),
+                    body: "Drag sliders to place this card in your POV.".into(),
+                    created_at: now_system,
+                    icon_key: None,
+                },
+                build_preview_badge_icon(),
+            )
+        });
+        let (w, h) = self.renderer.dimensions();
+        let rgba = self
+            .renderer
+            .render_notification(preview, Some(icon), now_system);
+        if self.presenter.submit_rgba8(w, h, rgba).is_err() {
+            self.handle_presenter_disconnect(now);
+            return;
+        }
+        let _ = self
+            .presenter
+            .set_alpha(self.dashboard_state.staged.overlay.opacity);
+        let _ = self.presenter.show();
+        self.preview_card_visible = true;
+        self.overlay_visible = true;
     }
 
     fn check_vr_health(&mut self, now: Instant, now_system: SystemTime) {
@@ -371,6 +771,16 @@ impl<P: VrPresenter> NotificationApp<P> {
     }
 
     fn handle_presenter_disconnect(&mut self, now: Instant) {
+        self.dashboard_renderer = None;
+        self.preview_cache = None;
+        self.renderer.evict_icon("nexavr.notifications.preview");
+        self.dashboard_state.on_leave_tab();
+        self.preview_card_visible = false;
+        if self.preview_renderer_dirty {
+            self.renderer.reconfigure(&self.config.overlay);
+            self.preview_renderer_dirty = false;
+        }
+        self.scheduler.set_dashboard_mode(DashboardMode::Closed, now);
         self.presenter.shutdown();
         self.overlay_visible = false;
         self.scheduler.force_hidden();
@@ -379,4 +789,44 @@ impl<P: VrPresenter> NotificationApp<P> {
             self.overlay_dirty = true;
         }
     }
+}
+
+/// Free function avoids borrowing `&mut self` around `self.renderer` / `self.presenter`.
+fn reconfigure_renderer_for_overlay<P: VrPresenter>(
+    renderer: &mut EmbeddedNotificationRenderer,
+    presenter: &P,
+    overlay_cfg: &crate::config::OverlayConfig,
+) {
+    renderer.reconfigure(overlay_cfg);
+    if overlay_cfg.auto_match_hmd_ppd
+        && let Some((w, h)) = presenter.recommended_overlay_resolution(overlay_cfg)
+    {
+        renderer.resize_for_hmd(w, h, overlay_cfg);
+    }
+}
+
+/// Synthesize a lightweight 128x128 preview badge once per dashboard session (`revision = 1`).
+fn build_preview_badge_icon() -> AppIcon {
+    const SIZE: u32 = 128;
+    let center = (SIZE as f32) * 0.5 - 0.5;
+    let radius = (SIZE as f32) * 0.46;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dist = (x as f32 - center).hypot(y as f32 - center);
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let off = ((y * SIZE + x) * 4) as usize;
+                let a = (cov * 255.0 + 0.5) as u8;
+                let in_glyph = (36..92).contains(&x) && (44..76).contains(&y);
+                let in_tail = (44..60).contains(&x) && (76..88).contains(&y);
+                if in_glyph || in_tail {
+                    rgba[off..off + 4].copy_from_slice(&[248, 250, 252, a]);
+                } else {
+                    rgba[off..off + 4].copy_from_slice(&[88, 101, 242, a]);
+                }
+            }
+        }
+    }
+    AppIcon::from_rgba8(SIZE, SIZE, &rgba, u64::MAX).expect("valid preview icon")
 }

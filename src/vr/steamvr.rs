@@ -5,12 +5,18 @@ use openvr_sys as sys;
 
 use crate::config::OverlayConfig;
 use crate::vr::{
-    VrError, VrPresenter, VrRuntimeStatus, compute_hmd_matched_resolution, headset_relative_matrix,
+    DashboardEvent, VrError, VrPresenter, VrRuntimeStatus, compute_hmd_matched_resolution,
+    headset_relative_matrix,
 };
 
 const OVERLAY_KEY: &CStr = c"nexavr.notifications.overlay";
 const OVERLAY_NAME: &CStr = c"VR Notifications";
+const DASHBOARD_KEY: &CStr = c"nexavr.notifications.settings";
+const DASHBOARD_NAME: &CStr = c"VR Notifications";
 const APP_KEY: &CStr = c"nexavr.notifications.overlay";
+const DASHBOARD_WIDTH_METERS: f32 = 1.85;
+const DASHBOARD_PIXEL_W: f32 = 1024.0;
+const DASHBOARD_PIXEL_H: f32 = 720.0;
 
 /// Native SteamVR overlay presenter using OpenVR's `VRApplication_Overlay` mode and
 /// raw RGBA8 pixel submission (`IVROverlay::SetOverlayRaw`), avoiding any application-owned
@@ -20,6 +26,8 @@ pub struct SteamVrOverlay {
     overlay: *mut sys::VR_IVROverlay_FnTable,
     applications: *mut sys::VR_IVRApplications_FnTable,
     handle: sys::VROverlayHandle_t,
+    dashboard_handle: sys::VROverlayHandle_t,
+    thumbnail_handle: sys::VROverlayHandle_t,
     hmd_eye_width: u32,
     hmd_tan_span_x: f32,
     visible: bool,
@@ -39,6 +47,8 @@ impl SteamVrOverlay {
             overlay: std::ptr::null_mut(),
             applications: std::ptr::null_mut(),
             handle: 0,
+            dashboard_handle: 0,
+            thumbnail_handle: 0,
             hmd_eye_width: 0,
             hmd_tan_span_x: 0.0,
             visible: false,
@@ -231,6 +241,11 @@ impl VrPresenter for SteamVrOverlay {
             return Err(e);
         }
         let _ = self.hide();
+
+        // Create the optional Standable-style SteamVR Dashboard taskbar tab.
+        // We upload only the tiny 128x128 taskbar thumbnail now; the main settings texture
+        // remains unallocated (0 B) until the user actually clicks our tab.
+        self.init_dashboard_overlay();
         Ok(true)
     }
 
@@ -458,17 +473,185 @@ impl VrPresenter for SteamVrOverlay {
         Ok(())
     }
 
+    fn is_dashboard_visible(&self) -> bool {
+        if !self.is_connected() || self.dashboard_handle == 0 {
+            return false;
+        }
+        // SAFETY: `self.overlay` is valid while `self.is_connected()`.
+        unsafe {
+            let ov = &*self.overlay;
+            ov.IsDashboardVisible.is_some_and(|f| f())
+        }
+    }
+
+    fn is_dashboard_tab_active(&self) -> bool {
+        if !self.is_connected() || self.dashboard_handle == 0 {
+            return false;
+        }
+        // SAFETY: `self.overlay` and `self.dashboard_handle` are valid while connected.
+        // Callers check `is_dashboard_visible()` first, so only query `IsActiveDashboardOverlay` here.
+        unsafe {
+            let ov = &*self.overlay;
+            ov.IsActiveDashboardOverlay
+                .is_some_and(|f| f(self.dashboard_handle))
+        }
+    }
+
+    fn poll_dashboard_events(&mut self, out: &mut Vec<DashboardEvent>) {
+        out.clear();
+        if !self.is_connected() || self.dashboard_handle == 0 {
+            return;
+        }
+        // SAFETY: `self.overlay` and `self.dashboard_handle` are valid while connected.
+        unsafe {
+            let ov = &*self.overlay;
+            let Some(poll_fn) = ov.PollNextOverlayEvent else {
+                return;
+            };
+            let mut event = std::mem::zeroed::<sys::VREvent_t>();
+            let event_size = std::mem::size_of::<sys::VREvent_t>() as u32;
+            let left_btn = sys::EVRMouseButton_VRMouseButton_Left as u32;
+            for _ in 0..64 {
+                if !poll_fn(self.dashboard_handle, &mut event, event_size) {
+                    break;
+                }
+                match event.eventType {
+                    t if t == sys::EVREventType_VREvent_OverlayShown as u32 => {
+                        out.push(DashboardEvent::Shown);
+                    }
+                    t if t == sys::EVREventType_VREvent_OverlayHidden as u32 => {
+                        out.push(DashboardEvent::Hidden);
+                    }
+                    t if t == sys::EVREventType_VREvent_MouseMove as u32 => {
+                        let m = event.data.mouse;
+                        out.push(DashboardEvent::PointerMove {
+                            x: m.x,
+                            y: DASHBOARD_PIXEL_H - m.y,
+                        });
+                    }
+                    t if t == sys::EVREventType_VREvent_MouseButtonDown as u32 => {
+                        let m = event.data.mouse;
+                        if (m.button & left_btn) != 0 {
+                            out.push(DashboardEvent::PointerDown {
+                                x: m.x,
+                                y: DASHBOARD_PIXEL_H - m.y,
+                            });
+                        }
+                    }
+                    t if t == sys::EVREventType_VREvent_MouseButtonUp as u32 => {
+                        let m = event.data.mouse;
+                        if (m.button & left_btn) != 0 {
+                            out.push(DashboardEvent::PointerUp {
+                                x: m.x,
+                                y: DASHBOARD_PIXEL_H - m.y,
+                            });
+                        }
+                    }
+                    t if t == sys::EVREventType_VREvent_FocusLeave as u32 => {
+                        out.push(DashboardEvent::PointerLeave);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn submit_dashboard_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), VrError> {
+        if !self.is_connected() || self.dashboard_handle == 0 {
+            return Err(VrError::RuntimeNotRunning(
+                "SteamVR dashboard overlay not available".into(),
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(VrError::InvalidPayload("dashboard dimensions overflow"))?;
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Err(VrError::InvalidPayload("dashboard RGBA8 slice length mismatch"));
+        }
+        // SAFETY: `rgba` matches `width * height * 4` and OpenVR reads synchronously.
+        let err = unsafe {
+            let ov = &*self.overlay;
+            let set_raw = ov.SetOverlayRaw.ok_or_else(|| {
+                VrError::OverlayError("IVROverlay::SetOverlayRaw missing in fn table".into())
+            })?;
+            set_raw(
+                self.dashboard_handle,
+                rgba.as_ptr() as *mut c_void,
+                width,
+                height,
+                4,
+            )
+        };
+        if err != sys::EVROverlayError_VROverlayError_None {
+            return Err(VrError::OverlayError(format!(
+                "SetOverlayRaw(dashboard) failed (code {err})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn clear_dashboard_texture(&mut self) {
+        if !self.is_connected() || self.dashboard_handle == 0 {
+            return;
+        }
+        // SAFETY: `self.overlay` and `self.dashboard_handle` are valid while connected.
+        unsafe {
+            let ov = &*self.overlay;
+            if let Some(clear_fn) = ov.ClearOverlayTexture {
+                let _ = clear_fn(self.dashboard_handle);
+            }
+        }
+    }
+
+    fn set_visible_in_dashboard(&mut self, visible: bool) -> Result<(), VrError> {
+        if !self.is_connected() {
+            return Err(VrError::RuntimeNotRunning("SteamVR not connected".into()));
+        }
+        // SAFETY: `self.overlay` and `self.handle` are valid while connected.
+        let err = unsafe {
+            let ov = &*self.overlay;
+            let flag_fn = ov.SetOverlayFlag.ok_or_else(|| {
+                VrError::OverlayError("IVROverlay::SetOverlayFlag missing in fn table".into())
+            })?;
+            flag_fn(self.handle, sys::VROverlayFlags_VisibleInDashboard, visible)
+        };
+        if err != sys::EVROverlayError_VROverlayError_None {
+            return Err(VrError::OverlayError(format!(
+                "SetOverlayFlag(VisibleInDashboard) failed (code {err})"
+            )));
+        }
+        Ok(())
+    }
+
     fn shutdown(&mut self) {
         if self.initialized {
-            if !self.overlay.is_null() && self.handle != 0 {
-                // SAFETY: Valid overlay handle owned by this instance before `VR_ShutdownInternal`.
+            if !self.overlay.is_null() {
+                // SAFETY: Destroy owned overlays before `VR_ShutdownInternal`.
+                // Never call `DestroyOverlay` on `thumbnail_handle` — OpenVR owns it
+                // and destroys it automatically alongside `dashboard_handle`.
                 unsafe {
                     let ov = &*self.overlay;
-                    if let Some(hide_fn) = ov.HideOverlay {
-                        let _ = hide_fn(self.handle);
+                    if self.dashboard_handle != 0 {
+                        if let Some(clear_fn) = ov.ClearOverlayTexture {
+                            let _ = clear_fn(self.dashboard_handle);
+                        }
+                        if let Some(destroy_fn) = ov.DestroyOverlay {
+                            let _ = destroy_fn(self.dashboard_handle);
+                        }
                     }
-                    if let Some(destroy_fn) = ov.DestroyOverlay {
-                        let _ = destroy_fn(self.handle);
+                    if self.handle != 0 {
+                        if let Some(hide_fn) = ov.HideOverlay {
+                            let _ = hide_fn(self.handle);
+                        }
+                        if let Some(destroy_fn) = ov.DestroyOverlay {
+                            let _ = destroy_fn(self.handle);
+                        }
                     }
                 }
             }
@@ -478,6 +661,8 @@ impl VrPresenter for SteamVrOverlay {
             }
         }
         self.handle = 0;
+        self.dashboard_handle = 0;
+        self.thumbnail_handle = 0;
         self.hmd_eye_width = 0;
         self.hmd_tan_span_x = 0.0;
         self.overlay = std::ptr::null_mut();
@@ -492,6 +677,139 @@ impl Drop for SteamVrOverlay {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+impl SteamVrOverlay {
+    fn init_dashboard_overlay(&mut self) {
+        if self.overlay.is_null() {
+            return;
+        }
+        // SAFETY: `self.overlay` is valid while connected; static C strings are valid.
+        unsafe {
+            let ov = &*self.overlay;
+            let Some(create_dash) = ov.CreateDashboardOverlay else {
+                return;
+            };
+            let mut dash_handle: sys::VROverlayHandle_t = 0;
+            let mut thumb_handle: sys::VROverlayHandle_t = 0;
+            let err = create_dash(
+                DASHBOARD_KEY.as_ptr() as *mut c_char,
+                DASHBOARD_NAME.as_ptr() as *mut c_char,
+                &mut dash_handle,
+                &mut thumb_handle,
+            );
+            if err != sys::EVROverlayError_VROverlayError_None || dash_handle == 0 {
+                eprintln!(
+                    "warning: CreateDashboardOverlay failed (code {err}); notifications remain active without settings tab"
+                );
+                return;
+            }
+            self.dashboard_handle = dash_handle;
+            self.thumbnail_handle = thumb_handle;
+
+            if let Some(width_fn) = ov.SetOverlayWidthInMeters {
+                let _ = width_fn(dash_handle, DASHBOARD_WIDTH_METERS);
+            }
+            if let Some(input_fn) = ov.SetOverlayInputMethod {
+                let _ = input_fn(dash_handle, sys::VROverlayInputMethod_Mouse);
+            }
+            if let Some(scale_fn) = ov.SetOverlayMouseScale {
+                let mut scale = sys::HmdVector2_t {
+                    v: [DASHBOARD_PIXEL_W, DASHBOARD_PIXEL_H],
+                };
+                let _ = scale_fn(dash_handle, &mut scale);
+            }
+            if let Some(cs_fn) = ov.SetOverlayTextureColorSpace {
+                let _ = cs_fn(dash_handle, sys::EColorSpace_ColorSpace_Gamma);
+            }
+            if let Some(flag_fn) = ov.SetOverlayFlag {
+                let _ = flag_fn(
+                    dash_handle,
+                    sys::VROverlayFlags_EnableClickStabilization,
+                    true,
+                );
+            }
+
+            if thumb_handle != 0
+                && let Some(set_raw) = ov.SetOverlayRaw
+            {
+                let icon = build_dashboard_thumbnail_rgba8();
+                let _ = set_raw(thumb_handle, icon.as_ptr() as *mut c_void, 128, 128, 4);
+                // `icon` (64 KiB) drops immediately here; OpenVR owns its copy.
+            }
+        }
+    }
+}
+
+/// Generate a crisp 128x128 RGBA8 taskbar icon (dark rounded slate tile + notification bell badge).
+fn build_dashboard_thumbnail_rgba8() -> Vec<u8> {
+    const SIZE: usize = 128;
+    let mut out = vec![0u8; SIZE * SIZE * 4];
+    let half = SIZE as f32 * 0.5;
+    let r = 28.0_f32;
+    let b = half - r;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let qx = (px - half).abs() - b;
+            let qy = (py - half).abs() - b;
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let t = py / SIZE as f32;
+            let mut cr = 26.0 + (14.0 - 26.0) * t;
+            let mut cg = 36.0 + (20.0 - 36.0) * t;
+            let mut cb = 58.0 + (34.0 - 58.0) * t;
+
+            // Subtle blue rim highlight.
+            if dist > -3.0 {
+                let rim = ((dist + 3.0) / 3.0).clamp(0.0, 1.0) * 0.65;
+                cr = cr * (1.0 - rim) + 110.0 * rim;
+                cg = cg * (1.0 - rim) + 168.0 * rim;
+                cb = cb * (1.0 - rim) + 255.0 * rim;
+            }
+
+            // Crisp stylized notification card glyph in center.
+            let in_card = (26..102).contains(&x) && (42..86).contains(&y);
+            let in_accent = (34..40).contains(&x) && (50..78).contains(&y);
+            let in_line1 = (48..90).contains(&x) && (54..61).contains(&y);
+            let in_line2 = (48..78).contains(&x) && (67..74).contains(&y);
+            if in_card {
+                cr = 44.0;
+                cg = 58.0;
+                cb = 86.0;
+            }
+            if in_accent {
+                cr = 96.0;
+                cg = 165.0;
+                cb = 250.0;
+            }
+            if in_line1 || in_line2 {
+                cr = 240.0;
+                cg = 246.0;
+                cb = 255.0;
+            }
+            // Small alert dot on top-right corner of the card glyph.
+            let dot_dist = (px - 96.0).hypot(py - 42.0);
+            if dot_dist <= 9.5 {
+                let dot_cov = (9.5 - dot_dist).clamp(0.0, 1.0);
+                cr = cr * (1.0 - dot_cov) + 96.0 * dot_cov;
+                cg = cg * (1.0 - dot_cov) + 165.0 * dot_cov;
+                cb = cb * (1.0 - dot_cov) + 250.0 * dot_cov;
+            }
+
+            let off = (y * SIZE + x) * 4;
+            out[off] = cr.clamp(0.0, 255.0) as u8;
+            out[off + 1] = cg.clamp(0.0, 255.0) as u8;
+            out[off + 2] = cb.clamp(0.0, 255.0) as u8;
+            out[off + 3] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    out
 }
 
 fn init_error_string(err: sys::EVRInitError) -> String {

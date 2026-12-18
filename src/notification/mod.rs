@@ -16,7 +16,8 @@ pub struct NotificationId(pub u64);
 /// Platform-independent notification payload stored inside the bounded queue.
 ///
 /// Icons are deliberately NOT stored inside each `Notification`; they live in
-/// [`IconCache`] keyed by `app_id` so repeated notifications share one buffer.
+/// [`IconCache`] keyed either by `icon_key` (per-notification custom image such as a Discord PFP)
+/// or by `app_id` (reusable application logo) so repeated notifications share one buffer.
 ///
 /// Privacy invariant: [`fmt::Debug`] redacts `title` and `body` to byte counts
 /// so diagnostic logs never inadvertently leak message contents.
@@ -28,6 +29,9 @@ pub struct Notification {
     pub title: String,
     pub body: String,
     pub created_at: SystemTime,
+    /// Optional content-addressed key inside [`IconCache`] for a per-notification custom image
+    /// (e.g. `"img:<hash>"`). When `None`, the renderer looks up the app's logo under `app_id`.
+    pub icon_key: Option<String>,
 }
 
 impl fmt::Debug for Notification {
@@ -39,6 +43,7 @@ impl fmt::Debug for Notification {
             .field("title_bytes", &self.title.len())
             .field("body_bytes", &self.body.len())
             .field("created_at", &self.created_at)
+            .field("has_custom_icon", &self.icon_key.is_some())
             .finish()
     }
 }
@@ -85,17 +90,67 @@ impl AppIcon {
     }
 
     /// Decode an encoded image blob (PNG/JPEG/BMP/ICO) into a bounded `AppIcon`.
-    /// Oversized icons are downscaled cleanly so one application cannot bloat cache memory.
+    /// Oversized or non-square icons are center-cropped and downscaled cleanly so avatars
+    /// never stretch and one application cannot bloat cache memory.
     pub fn decode_encoded(bytes: &[u8], max_edge: u32, revision: u64) -> Option<Self> {
+        Self::decode_encoded_with_options(bytes, max_edge, false, revision)
+    }
+
+    /// Decode an encoded image blob into a bounded square `AppIcon`, optionally applying a
+    /// smooth 1px anti-aliased circular alpha mask (`hint-crop="circle"`).
+    pub fn decode_encoded_with_options(
+        bytes: &[u8],
+        max_edge: u32,
+        circle_crop: bool,
+        revision: u64,
+    ) -> Option<Self> {
         let img = image::load_from_memory(bytes).ok()?;
         let max_edge = max_edge.max(16);
-        let resized = if img.width() > max_edge || img.height() > max_edge {
-            img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let target_edge = w.min(h).min(max_edge);
+        let resized = if w != h || w > max_edge || h > max_edge {
+            img.resize_to_fill(target_edge, target_edge, image::imageops::FilterType::Triangle)
         } else {
             img
         };
-        let rgba = resized.to_rgba8();
+        let mut rgba = resized.to_rgba8();
+        if circle_crop {
+            apply_circle_alpha_mask(&mut rgba);
+        }
         Self::from_rgba8(rgba.width(), rgba.height(), rgba.as_raw(), revision)
+    }
+}
+
+/// Apply a crisp 1px anti-aliased circular alpha mask in-place for `hint-crop="circle"` avatars.
+fn apply_circle_alpha_mask(img: &mut image::RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = cx.min(cy) - 0.5;
+    let raw = img.as_mut();
+
+    for y in 0..h {
+        let dy = (y as f32 + 0.5) - cy;
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) - cx;
+            let dist = dx.hypot(dy);
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            let px_off = row_off + x * 4;
+            if cov <= 0.0 {
+                raw[px_off..px_off + 4].fill(0);
+            } else if cov < 1.0 {
+                let a = (f32::from(raw[px_off + 3]) * cov + 0.5) as u8;
+                raw[px_off + 3] = a;
+            }
+        }
     }
 }
 
@@ -109,6 +164,10 @@ pub struct IconCache {
     entries: HashMap<String, Arc<AppIcon>>,
     lru: VecDeque<String>,
 }
+
+/// Maximum decoded icon edge length in pixels (sharp 1:1 for the enlarged 172px icon box at
+/// 1024x320 while keeping 64 cached icons <= 9 MiB total).
+pub const MAX_DECODED_ICON_EDGE: u32 = 192;
 
 impl IconCache {
     pub fn new(capacity: usize) -> Self {
@@ -152,10 +211,22 @@ impl IconCache {
         app_id: &str,
         encoded_bytes: &[u8],
     ) -> Option<(Arc<AppIcon>, Option<String>)> {
+        self.insert_encoded_with_options(app_id, encoded_bytes, false)
+    }
+
+    /// Insert or replace an icon from encoded image bytes, optionally applying circular cropping.
+    /// Returns `(inserted_icon, evicted_key)`.
+    pub fn insert_encoded_with_options(
+        &mut self,
+        key: &str,
+        encoded_bytes: &[u8],
+        circle_crop: bool,
+    ) -> Option<(Arc<AppIcon>, Option<String>)> {
         let rev = self.next_revision;
-        let icon = AppIcon::decode_encoded(encoded_bytes, 128, rev)?;
+        let icon =
+            AppIcon::decode_encoded_with_options(encoded_bytes, MAX_DECODED_ICON_EDGE, circle_crop, rev)?;
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
-        Some(self.insert_icon(app_id, icon))
+        Some(self.insert_icon(key, icon))
     }
 
     /// Insert or replace a pre-decoded `AppIcon`. Returns `(stored_icon, evicted_app_id)`.
@@ -356,6 +427,7 @@ mod tests {
             title: "Secret Title".into(),
             body: "Top secret message body".into(),
             created_at: SystemTime::UNIX_EPOCH,
+            icon_key: None,
         };
         let dbg = format!("{n:?}");
         assert!(!dbg.contains("Secret Title"));
@@ -386,5 +458,22 @@ mod tests {
         assert_eq!(ev2.as_deref(), Some("b"));
         assert_eq!(cache.len(), 2);
         assert!(cache.peek("b").is_none());
+    }
+
+    #[test]
+    fn decode_encoded_with_options_center_crops_and_masks_circle() {
+        // 64x32 non-square image -> center-cropped to 32x32 with circular alpha mask.
+        let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 120, 40, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let icon = AppIcon::decode_encoded_with_options(&png, 192, true, 1).expect("decode");
+        assert_eq!((icon.width, icon.height), (32, 32));
+        // Outer corner (0, 0) must be fully transparent (BGRA [0, 0, 0, 0]).
+        assert_eq!(&icon.bgra[0..4], &[0, 0, 0, 0]);
+        // Center pixel (16, 16) must remain fully opaque with BGRA channel order [40, 120, 200, 255].
+        let center_off = (16 * 32 + 16) * 4;
+        assert_eq!(&icon.bgra[center_off..center_off + 4], &[40, 120, 200, 255]);
     }
 }

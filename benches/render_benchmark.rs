@@ -72,6 +72,7 @@ fn main() {
                 (i % 15) + 1
             ),
             created_at: base_time - Duration::from_secs((i % 5) * 60),
+            icon_key: None,
         })
         .collect();
 
@@ -85,6 +86,7 @@ fn main() {
                 "新しいワールド #{i} が開きました！Ready for session #{i}? 参加しましょう ✨"
             ),
             created_at: base_time - Duration::from_secs((i % 5) * 60),
+            icon_key: None,
         })
         .collect();
 
@@ -238,6 +240,7 @@ fn main() {
             title: format!("Burst Message #{i}"),
             body: format!("Repeated burst payload iteration {i} for memory qualification."),
             created_at: base_time,
+            icon_key: None,
         };
         let bytes = renderer_648.render_notification(&burst, cached.as_deref(), base_time);
         std::hint::black_box(bytes);
@@ -254,6 +257,7 @@ fn main() {
             title: format!("Burst Message #{i}"),
             body: format!("Repeated burst payload iteration {i} for memory qualification."),
             created_at: base_time,
+            icon_key: None,
         };
         let bytes = renderer_1024.render_notification(&burst, cached.as_deref(), base_time);
         std::hint::black_box(bytes);
@@ -271,6 +275,123 @@ fn main() {
     }
     if let Some(m) = mem_after_1024 {
         print_memory_line("Memory (after 300 burst renders @ 1024x320)", m);
+    }
+
+    // 4. Lazy DashboardRenderer benchmark (1024x720 RGBA8): warm slider-drag latency, allocs,
+    //    and exact process memory before open -> active -> after drop.
+    {
+        use vr_notifications::config::AppConfig;
+        use vr_notifications::ui::{DashboardRenderer, DashboardState};
+        use vr_notifications::vr::DashboardEvent;
+
+        let cfg = AppConfig::default().validated();
+        let mut state = DashboardState::new(&cfg);
+        state.on_enter_tab();
+
+        let mem_dash_before = process_memory_info();
+        let mut dash = DashboardRenderer::new();
+        let cold_t0 = Instant::now();
+        let res = (cfg.overlay.width_px, cfg.overlay.height_px);
+        let cold_bytes = dash.render(&state, &cfg, &cfg, res);
+        std::hint::black_box(cold_bytes);
+        let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
+        let mem_dash_active = process_memory_info();
+
+        // Separate status-transition drag (Saved <-> UnappliedAndUnsaved, 4 rects across header/footer)
+        // from pure warmed steady-state single-slider drag (n=500, strictly away from default 1.15 m).
+        let mut transition_samples = Vec::with_capacity(60);
+        for i in 0..60u32 {
+            // Alternate between default x=450 (1.15 m -> Saved) and x=650 (UnappliedAndUnsaved).
+            let x = if i % 2 == 0 { 650.0 } else { 450.0 };
+            let _ = state.handle_event(DashboardEvent::PointerDown { x, y: 316.0 });
+            let t0 = Instant::now();
+            let bytes = dash.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(bytes);
+            transition_samples.push(t0.elapsed());
+        }
+        transition_samples.sort_unstable();
+
+        // Warm steady-state drag strictly above default x=450 (15 px > 10.32 px/step ensures every move updates).
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: 490.0, y: 316.0 });
+        let _ = dash.render(&state, &cfg, &cfg, res);
+        let mut samples = Vec::with_capacity(500);
+        reset_alloc_counters();
+        for i in 0..500u32 {
+            let x = 490.0 + ((i + 1) % 20) as f32 * 15.0;
+            let _ = state.handle_event(DashboardEvent::PointerMove { x, y: 316.0 });
+            let t0 = Instant::now();
+            let bytes = dash.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(bytes);
+            samples.push(t0.elapsed());
+        }
+        let (dash_allocs, dash_bytes, dash_net) = read_alloc_counters();
+        samples.sort_unstable();
+        drop(dash);
+        let mem_dash_after = process_memory_info();
+
+        // Multi-cycle (50x) open/drag/drop stability check confirming plateaued memory (zero leak).
+        reset_alloc_counters();
+        for _ in 0..25 {
+            let mut d = DashboardRenderer::new();
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: 420.0, y: 316.0 });
+            let b = d.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(b);
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: 640.0, y: 316.0 });
+            let b = d.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(b);
+        }
+        let (_, _, net_first_25) = read_alloc_counters();
+        let mem_dash_after_25x = process_memory_info();
+
+        reset_alloc_counters();
+        for _ in 0..25 {
+            let mut d = DashboardRenderer::new();
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: 420.0, y: 316.0 });
+            let b = d.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(b);
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: 640.0, y: 316.0 });
+            let b = d.render(&state, &cfg, &cfg, res);
+            std::hint::black_box(b);
+        }
+        let (_, _, net_next_25) = read_alloc_counters();
+        let mem_dash_after_50x = process_memory_info();
+
+        println!(
+            "\n[Dashboard 1024x720 Reactive Slider Drag] cold = {:.2} ms | warm (n=500): med = {:.3} ms | p95 = {:.3} ms | p99 = {:.3} ms | max = {:.3} ms | allocs/step = {:.1} ({:.1} KiB, net {:+.1} B/step)",
+            cold_ms,
+            percentile_ms(&samples, 0.50),
+            percentile_ms(&samples, 0.95),
+            percentile_ms(&samples, 0.99),
+            samples.last().map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+            dash_allocs as f64 / 500.0,
+            (dash_bytes as f64 / 500.0) / 1024.0,
+            dash_net as f64 / 500.0,
+        );
+        println!(
+            "Dashboard Status-Transition Drag (Saved<->Unapplied, n=60, 4 rects): med = {:.3} ms | p95 = {:.3} ms | p99 = {:.3} ms | max = {:.3} ms",
+            percentile_ms(&transition_samples, 0.50),
+            percentile_ms(&transition_samples, 0.95),
+            percentile_ms(&transition_samples, 0.99),
+            transition_samples.last().map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+        );
+        println!(
+            "Dashboard 50x Open/Drag/Drop Net Heap: cycles 1..25 = {net_first_25:+} B | cycles 26..50 = {net_next_25:+} B"
+        );
+        if let Some(m) = mem_dash_before {
+            print_memory_line("Dashboard Memory (before open)", m);
+        }
+        if let Some(m) = mem_dash_active {
+            print_memory_line("Dashboard Memory (active 1024x720)", m);
+        }
+        if let Some(m) = mem_dash_after {
+            print_memory_line("Dashboard Memory (after drop)", m);
+        }
+        if let Some(m) = mem_dash_after_25x {
+            print_memory_line("Dashboard Memory (after 25x cycles)", m);
+        }
+        if let Some(m) = mem_dash_after_50x {
+            print_memory_line("Dashboard Memory (after 50x cycles)", m);
+        }
     }
 }
 

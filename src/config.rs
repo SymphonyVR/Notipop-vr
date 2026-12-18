@@ -300,15 +300,53 @@ impl AppConfig {
         }
     }
 
-    /// Write configuration to `path`, creating parent directories as needed.
+    /// Atomically write configuration to `path`, creating parent directories as needed.
+    ///
+    /// Writes to a sibling temporary file, flushes via `sync_all`, and renames over `path`
+    /// so a crash or power loss mid-save can never truncate or corrupt the RON file.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::io::Write as _;
+
+        let file_name = path.file_name().ok_or_else(|| {
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "config path has no file name",
+            ))
+        })?;
+        if path.is_dir() {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "config path is a directory",
+            )));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(ConfigError::Io)?;
         }
         let body = self.to_ron_string()?;
-        fs::write(path, body).map_err(ConfigError::Io)
+
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => std::path::PathBuf::from(tmp_name),
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
+        Ok(())
     }
 }
 
@@ -349,5 +387,38 @@ mod tests {
         assert_eq!(valid.overlay.position_meters, [0.0, -5.0, 0.5]);
         assert_eq!(valid.behavior.max_pending, 128);
         assert_eq!(valid.behavior.max_cached_icons, 1);
+    }
+
+    #[test]
+    fn atomic_save_round_trips_and_leaves_no_tmp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "vr-notif-cfg-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("vr-notifications.ron");
+        let mut cfg = AppConfig::default().validated();
+        cfg.overlay.position_meters = [0.22, -0.18, -1.45];
+        cfg.overlay.physical_width_meters = 0.72;
+        cfg.overlay.text_scale = 1.25;
+
+        cfg.save(&path).expect("atomic save");
+        let tmp_path = dir.join("vr-notifications.ron.tmp");
+        assert!(!tmp_path.exists(), "atomic save must not leave .tmp behind");
+
+        let reloaded = AppConfig::load_or_default(&path).expect("reload");
+        assert_eq!(reloaded, cfg);
+
+        // Overwriting an existing RON file must also succeed atomically without leaving `.tmp`.
+        cfg.overlay.pitch_deg = -12.0;
+        cfg.save(&path).expect("atomic overwrite");
+        assert!(!tmp_path.exists(), "atomic overwrite must not leave .tmp behind");
+        let overwritten = AppConfig::load_or_default(&path).expect("reload overwritten");
+        assert_eq!(overwritten.overlay.pitch_deg, -12.0);
+
+        // Missing file_name / directory path must fail cleanly without touching siblings.
+        assert!(cfg.save(&dir).is_err());
+        assert!(cfg.save(Path::new(".")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

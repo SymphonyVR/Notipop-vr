@@ -22,7 +22,10 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::core::{HSTRING, PWSTR};
 
 use crate::notification::{AppIcon, Notification, NotificationId, PermissionState, sanitize_single_line};
-use crate::platform::{LogoProbeEntry, PlatformError, PlatformEvent, PlatformProbeReport};
+use crate::platform::{
+    LogoProbeEntry, NotificationImage, PlatformError, PlatformEvent, PlatformProbeReport,
+    wpn_images,
+};
 
 /// Windows `DateTime.UniversalTime` epoch offset between 1601-01-01 and 1970-01-01 in 100ns ticks.
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
@@ -332,13 +335,33 @@ pub fn probe_windows_notifications() -> Result<PlatformProbeReport, PlatformErro
             if !seen.insert(app_id.clone()) {
                 continue;
             }
-            let status_desc = match app_info.DisplayInfo() {
+            let winrt_desc = match app_info.DisplayInfo() {
                 Err(e) => format!("DisplayInfo err: {e}"),
                 Ok(di) => probe_display_logo(&di),
             };
+            let wpn_desc = match item.Id().ok().and_then(wpn_images::extract_custom_notification_image) {
+                Some(extracted) => {
+                    let dec = match AppIcon::decode_encoded_with_options(
+                        &extracted.image.bytes,
+                        crate::notification::MAX_DECODED_ICON_EDGE,
+                        extracted.image.circle_crop,
+                        1,
+                    ) {
+                        Some(ic) => format!("decoded {}x{} OK", ic.width, ic.height),
+                        None => "decode FAILED".to_owned(),
+                    };
+                    format!(
+                        "placement={}, circle={}, bytes={}, {dec}",
+                        extracted.placement.as_str(),
+                        extracted.image.circle_crop,
+                        extracted.image.bytes.len()
+                    )
+                }
+                None => "none".to_owned(),
+            };
             samples.push(LogoProbeEntry {
                 app_id,
-                status: status_desc,
+                status: format!("winrt_logo=[{winrt_desc}] | wpn_custom=[{wpn_desc}]"),
             });
         }
         (count, samples)
@@ -356,8 +379,8 @@ pub fn probe_windows_notifications() -> Result<PlatformProbeReport, PlatformErro
 
 fn probe_display_logo(display_info: &windows::ApplicationModel::AppDisplayInfo) -> String {
     let stream_ref = match display_info.GetLogo(Size {
-        Width: 96.0,
-        Height: 96.0,
+        Width: 192.0,
+        Height: 192.0,
     }) {
         Ok(r) => r,
         Err(e) => return format!("GetLogo err: {e}"),
@@ -580,12 +603,12 @@ fn run_listener_thread(
                 UserNotificationChangedKind::Added => {
                     match cb_listener.GetNotification(raw_id) {
                         Ok(user_notif) => {
-                            if let Some((notification, icon_bytes)) =
+                            if let Some((notification, icon)) =
                                 extract_notification(&user_notif, &cb_logos)
                             {
                                 let _ = cb_tx.try_send(PlatformEvent::NotificationArrived {
                                     notification,
-                                    icon_bytes,
+                                    icon,
                                 });
                             }
                         }
@@ -671,12 +694,9 @@ fn reconcile_now(
             live_ids.insert(NotificationId(u64::from(raw_id)));
         }
         if forward_existing
-            && let Some((notification, icon_bytes)) = extract_notification(&item, cached_icon_apps)
+            && let Some((notification, icon)) = extract_notification(&item, cached_icon_apps)
         {
-            let _ = event_tx.try_send(PlatformEvent::NotificationArrived {
-                notification,
-                icon_bytes,
-            });
+            let _ = event_tx.try_send(PlatformEvent::NotificationArrived { notification, icon });
         }
     }
     let _ = event_tx.try_send(PlatformEvent::ReconciledLiveIds(live_ids));
@@ -709,8 +729,9 @@ fn map_access_status(status: UserNotificationListenerAccessStatus) -> Permission
 fn extract_notification(
     user_notif: &UserNotification,
     cached_icon_apps: &Arc<Mutex<HashSet<String>>>,
-) -> Option<(Notification, Option<Vec<u8>>)> {
-    let id = NotificationId(u64::from(user_notif.Id().ok()?));
+) -> Option<(Notification, Option<NotificationImage>)> {
+    let raw_id = user_notif.Id().ok()?;
+    let id = NotificationId(u64::from(raw_id));
 
     let app_info = user_notif.AppInfo().ok();
     let app_id = app_info
@@ -732,17 +753,27 @@ fn extract_notification(
         .map(|dt| windows_datetime_to_system_time(dt.universal_time))
         .unwrap_or_else(SystemTime::now);
 
-    // Check against the exact sanitized key resident in `NotificationApp`'s `IconCache`.
-    let normalized_app_id = sanitize_single_line(&app_id, 256);
-    let already_cached = !normalized_app_id.is_empty()
-        && cached_icon_apps
-            .lock()
-            .is_ok_and(|guard| guard.contains(&normalized_app_id));
-
-    let icon_bytes = if !already_cached {
-        display_info.as_ref().and_then(read_app_logo_bytes)
+    // Tier 1: Per-notification custom image from Windows `wpndatabase.db` toast XML
+    // (e.g. Discord PFP `appLogoOverride`, VRCX avatar, hero/inline image).
+    // Fetched immediately while short-lived app temp files are still present on disk.
+    let icon = if let Some(extracted) = wpn_images::extract_custom_notification_image(raw_id) {
+        Some(extracted.image)
     } else {
-        None
+        // Tier 2: Reusable application logo via WinRT `AppDisplayInfo::GetLogo` (fetched only
+        // when not already resident in `NotificationApp`'s `IconCache`).
+        let normalized_app_id = sanitize_single_line(&app_id, 256);
+        let already_cached = !normalized_app_id.is_empty()
+            && cached_icon_apps
+                .lock()
+                .is_ok_and(|guard| guard.contains(&normalized_app_id));
+        if !already_cached {
+            display_info
+                .as_ref()
+                .and_then(read_app_logo_bytes)
+                .map(NotificationImage::app_logo)
+        } else {
+            None
+        }
     };
 
     Some((
@@ -753,8 +784,9 @@ fn extract_notification(
             title,
             body,
             created_at,
+            icon_key: None,
         },
-        icon_bytes,
+        icon,
     ))
 }
 
@@ -798,8 +830,8 @@ fn extract_toast_text(user_notif: &UserNotification) -> (String, String) {
 fn read_app_logo_bytes(display_info: &windows::ApplicationModel::AppDisplayInfo) -> Option<Vec<u8>> {
     let stream_ref = display_info
         .GetLogo(Size {
-            Width: 96.0,
-            Height: 96.0,
+            Width: 192.0,
+            Height: 192.0,
         })
         .ok()?;
     let stream: IRandomAccessStreamWithContentType = stream_ref.OpenReadAsync().ok()?.join().ok()?;

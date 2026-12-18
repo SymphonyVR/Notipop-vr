@@ -127,6 +127,7 @@ impl NotificationQueue {
         {
             if active.notification.title == notification.title
                 && active.notification.body == notification.body
+                && active.notification.icon_key == notification.icon_key
             {
                 self.stats.dropped_duplicate += 1;
                 return EnqueueOutcome::Dropped(DropReason::Duplicate);
@@ -140,7 +141,10 @@ impl NotificationQueue {
 
         // Replace queued entry with the same OS ID if it updated before display.
         if let Some(existing) = self.pending.iter_mut().find(|n| n.id == notification.id) {
-            if existing.title == notification.title && existing.body == notification.body {
+            if existing.title == notification.title
+                && existing.body == notification.body
+                && existing.icon_key == notification.icon_key
+            {
                 self.stats.dropped_duplicate += 1;
                 return EnqueueOutcome::Dropped(DropReason::Duplicate);
             }
@@ -370,6 +374,7 @@ mod tests {
             title: title.into(),
             body: body.into(),
             created_at: SystemTime::UNIX_EPOCH,
+            icon_key: None,
         }
     }
 

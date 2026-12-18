@@ -4,8 +4,9 @@ use std::time::{Duration, Instant, SystemTime};
 use vr_notifications::app::NotificationApp;
 use vr_notifications::config::{AppConfig, FilterMode, PrivacyMode};
 use vr_notifications::notification::{AppIcon, Notification, NotificationId, PermissionState};
-use vr_notifications::platform::PlatformEvent;
-use vr_notifications::vr::HeadlessPresenter;
+use vr_notifications::platform::{NotificationImage, PlatformEvent};
+use vr_notifications::ui::PersistenceStatus;
+use vr_notifications::vr::{DashboardEvent, HeadlessPresenter};
 
 fn make_notif(id: u64, app_id: &str, app_name: &str, title: &str, body: &str) -> Notification {
     Notification {
@@ -15,6 +16,7 @@ fn make_notif(id: u64, app_id: &str, app_name: &str, title: &str, body: &str) ->
         title: title.into(),
         body: body.into(),
         created_at: SystemTime::now(),
+        icon_key: None,
     }
 }
 
@@ -53,7 +55,7 @@ fn idle_and_static_display_perform_zero_extra_renders_and_uploads() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "com.discord", "Discord", "Alex", "VR tonight?"),
-            icon_bytes: Some(encode_test_png([88, 101, 242, 255])),
+            icon: Some(NotificationImage::app_logo(encode_test_png([88, 101, 242, 255]))),
         },
         t_arrive,
         sys,
@@ -100,7 +102,7 @@ fn steamvr_restart_automatically_recovers_active_overlay() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(10, "steam", "Steam", "Friend", "Joined game"),
-            icon_bytes: None,
+            icon: None,
         },
         now,
         sys,
@@ -132,7 +134,7 @@ fn permission_revocation_degrades_gracefully_and_recovers() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "app", "App", "Hello", "World"),
-            icon_bytes: None,
+            icon: None,
         },
         now,
         sys,
@@ -151,7 +153,7 @@ fn permission_revocation_degrades_gracefully_and_recovers() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(2, "app", "App", "Blocked", "While denied"),
-            icon_bytes: None,
+            icon: None,
         },
         now + Duration::from_millis(400),
         sys,
@@ -168,7 +170,7 @@ fn permission_revocation_degrades_gracefully_and_recovers() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(3, "app", "App", "Back", "Online"),
-            icon_bytes: None,
+            icon: None,
         },
         now + Duration::from_millis(700),
         sys,
@@ -205,7 +207,7 @@ fn notification_flood_malformed_and_complex_unicode_stay_bounded() {
                     "Title\tWith\r\nControls 🔥",
                     &huge_body,
                 ),
-                icon_bytes: Some(png.clone()),
+                icon: Some(NotificationImage::app_logo(png.clone())),
             },
             now + Duration::from_millis(i),
             sys,
@@ -234,7 +236,7 @@ fn allowlist_privacy_and_external_removal_reconciliation() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "other", "OtherApp", "Noise", "Ignored"),
-            icon_bytes: None,
+            icon: None,
         },
         now,
         sys,
@@ -245,7 +247,7 @@ fn allowlist_privacy_and_external_removal_reconciliation() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(2, "com.discord", "Discord", "Alex", "Super secret text"),
-            icon_bytes: None,
+            icon: None,
         },
         now,
         sys,
@@ -347,7 +349,7 @@ fn expired_active_preserves_fifo_order_and_blocked_apps_do_not_evict_icons() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "allowed.app", "Allowed", "First", "Msg 1"),
-            icon_bytes: Some(png.clone()),
+            icon: Some(NotificationImage::app_logo(png.clone())),
         },
         now,
         sys,
@@ -358,7 +360,7 @@ fn expired_active_preserves_fifo_order_and_blocked_apps_do_not_evict_icons() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(2, "blocked.app", "Blocked", "Spam", "Drop me"),
-            icon_bytes: Some(png),
+            icon: Some(NotificationImage::app_logo(png)),
         },
         now + Duration::from_millis(100),
         sys,
@@ -369,7 +371,7 @@ fn expired_active_preserves_fifo_order_and_blocked_apps_do_not_evict_icons() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(3, "allowed.app", "Allowed", "Second", "Msg 2"),
-            icon_bytes: None,
+            icon: None,
         },
         now + Duration::from_millis(200),
         sys,
@@ -379,7 +381,7 @@ fn expired_active_preserves_fifo_order_and_blocked_apps_do_not_evict_icons() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(4, "allowed.app", "Allowed", "Third", "Msg 3"),
-            icon_bytes: None,
+            icon: None,
         },
         now + Duration::from_millis(1_500),
         sys,
@@ -413,7 +415,7 @@ fn auto_match_hmd_ppd_resizes_renderer_on_connect() {
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "discord", "Discord", "Alex", "Sharp HMD matched text"),
-            icon_bytes: None,
+            icon: None,
         },
         now,
         sys,
@@ -432,4 +434,324 @@ fn auto_match_hmd_ppd_resizes_renderer_on_connect() {
     app.tick(t_reconnect, sys);
     assert!(app.presenter().connected);
     assert_eq!(app.renderer().dimensions(), (768, 240));
+}
+
+#[test]
+fn per_notification_custom_images_do_not_clobber_same_app_and_respect_privacy() {
+    let now = Instant::now();
+    let sys = SystemTime::now();
+    let mut cfg = AppConfig::default();
+    cfg.behavior.display_duration_ms = 1_000;
+
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), now);
+    let alex_pfp = encode_test_png([235, 64, 52, 255]); // red avatar
+    let bob_pfp = encode_test_png([52, 220, 110, 255]); // green avatar
+
+    // Two Discord messages arrive back-to-back with distinct per-notification PFPs.
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(1, "com.discord", "Discord", "Alex", "First message"),
+            icon: Some(NotificationImage::custom("img:alex".into(), alex_pfp, true)),
+        },
+        now,
+        sys,
+    );
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(2, "com.discord", "Discord", "Bob", "Second message"),
+            icon: Some(NotificationImage::custom("img:bob".into(), bob_pfp, true)),
+        },
+        now + Duration::from_millis(50),
+        sys,
+    );
+
+    // Center of enlarged icon box while Alex is active must be strongly red (R >> G).
+    let layout = vr_notifications::ui::CardLayout::compute(1024, 320, 26.0, 1.0);
+    let cx = (layout.icon_image.x + layout.icon_image.w / 2) as usize;
+    let cy = (layout.icon_image.y + layout.icon_image.h / 2) as usize;
+    let center_off = (cy * 1024 + cx) * 4;
+    let alex_rgba = app.renderer().rgba_bytes();
+    assert!(
+        alex_rgba[center_off] > 180 && alex_rgba[center_off + 1] < 100,
+        "expected red Alex avatar at icon center, got {:?}",
+        &alex_rgba[center_off..center_off + 4]
+    );
+
+    // Advance past Alex's expiration -> Bob promotes and must render Bob's green avatar (G >> R).
+    app.tick(now + Duration::from_millis(1_100), sys);
+    assert_eq!(app.active_notification_id(), Some(NotificationId(2)));
+    let bob_rgba = app.renderer().rgba_bytes();
+    assert!(
+        bob_rgba[center_off + 1] > 170 && bob_rgba[center_off] < 100,
+        "expected green Bob avatar at icon center, got {:?}",
+        &bob_rgba[center_off..center_off + 4]
+    );
+
+    // Under HideTitleAndBody privacy mode, a new sender's custom PFP must be suppressed (not cached).
+    app.filter_mut().set_privacy_mode(PrivacyMode::HideTitleAndBody);
+    let cached_before = app.render_stats().cached_textures;
+    let carol_pfp = encode_test_png([40, 120, 250, 255]);
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(3, "com.discord", "Discord", "Carol", "Private DM"),
+            icon: Some(NotificationImage::custom("img:carol".into(), carol_pfp, true)),
+        },
+        now + Duration::from_millis(2_500),
+        sys,
+    );
+    assert_eq!(app.active_notification_id(), Some(NotificationId(3)));
+    assert_eq!(
+        app.render_stats().cached_textures,
+        cached_before,
+        "HideTitleAndBody must not cache or display per-notification custom PFPs"
+    );
+}
+
+#[test]
+fn dashboard_settings_reactive_lazy_ram_and_explicit_apply_save_revert() {
+    let now = Instant::now();
+    let sys = SystemTime::now();
+    let dir = std::env::temp_dir().join(format!("vr-notif-dash-test-{}", std::process::id()));
+    let cfg_path = dir.join("vr-notifications.ron");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cfg = AppConfig::default().validated();
+    let mut app = NotificationApp::new(cfg.clone(), HeadlessPresenter::new_connected(), now);
+    app.set_config_path(cfg_path.clone());
+
+    // 1. Closed: 0 B dashboard renderer allocated, zero clears/submits.
+    assert!(!app.dashboard_renderer_allocated());
+    assert_eq!(app.presenter().dashboard_submit_count, 0);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::Saved);
+
+    // 2. Open SteamVR dashboard + click our tab -> lazy-allocates renderer & shows preview card
+    //    without touching NotificationQueue stats.
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_open = now + Duration::from_secs(3);
+    app.tick(t_open, sys);
+
+    assert!(app.dashboard_renderer_allocated());
+    assert!(app.presenter().visible_in_dashboard);
+    assert!(app.presenter().visible);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+    assert_eq!(app.queue_stats().accepted, 0);
+
+    // 3. Staring at the open tab with zero pointer events performs ZERO extra renders/uploads!
+    for step in 1..=10 {
+        app.tick(t_open + Duration::from_millis(step * 20), sys);
+    }
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+    assert_eq!(app.render_stats().render_count, 1);
+
+    // 4. Drag Distance slider -> live preview updates, ACTIVE config unchanged, ZERO disk writes,
+    //    status unmistakably reports UnappliedAndUnsaved.
+    let dist_y = 164.0 + 2.0 * 64.0 + 24.0;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 650.0, y: dist_y });
+    let t_drag = t_open + Duration::from_millis(240);
+    app.tick(t_drag, sys);
+
+    assert_eq!(app.dashboard_status(), PersistenceStatus::UnappliedAndUnsaved);
+    assert_eq!(
+        app.config().overlay.position_meters[2],
+        cfg.overlay.position_meters[2],
+        "dragging slider must not mutate active config before Apply/Save"
+    );
+    let preview_z = app
+        .presenter()
+        .last_configured_overlay
+        .as_ref()
+        .unwrap()
+        .position_meters[2];
+    assert!(preview_z < -1.5, "preview overlay should move farther away, got {preview_z}");
+    assert!(!cfg_path.exists(), "dragging sliders must never write to disk");
+
+    // 5. Switch away from tab without Apply/Save -> ZERO disk writes, dashboard renderer freed,
+    //    compositor texture cleared, preview hidden, real overlay reverted back to active config!
+    app.presenter_mut().dashboard_tab_active = false;
+    let t_leave = t_drag + Duration::from_millis(20);
+    app.tick(t_leave, sys);
+
+    assert!(!app.dashboard_renderer_allocated());
+    assert_eq!(app.render_stats().cached_textures, 0, "preview icon texture must be evicted on leave");
+    assert_eq!(app.presenter().dashboard_clear_count, 1);
+    assert!(!app.presenter().visible_in_dashboard);
+    assert!(!app.presenter().visible);
+    assert_eq!(
+        app.presenter()
+            .last_configured_overlay
+            .as_ref()
+            .unwrap()
+            .position_meters[2],
+        cfg.overlay.position_meters[2],
+        "leaving without Apply must revert live overlay back to active config"
+    );
+    assert!(!cfg_path.exists(), "leaving tab must never auto-save to disk");
+
+    // 6. Reopen tab -> staged draft is still preserved with UnappliedAndUnsaved status!
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_reopen = t_leave + Duration::from_millis(600);
+    app.tick(t_reopen, sys);
+    assert!(app.dashboard_renderer_allocated());
+    assert_eq!(app.dashboard_status(), PersistenceStatus::UnappliedAndUnsaved);
+
+    // 7. Click Apply (x=788, y=660) -> updates active config in memory, ZERO disk writes,
+    //    status becomes AppliedNotSaved.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
+    let t_apply = t_reopen + Duration::from_millis(20);
+    app.tick(t_apply, sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::AppliedNotSaved);
+    assert_eq!(app.config().overlay.position_meters[2], preview_z);
+    assert!(!cfg_path.exists(), "Apply must not write to disk");
+
+    // 8. Click Save (x=920, y=660) -> atomic write to disk succeeds, status becomes Saved.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 920.0, y: 660.0 });
+    let t_save = t_apply + Duration::from_millis(20);
+    app.tick(t_save, sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::Saved);
+    assert!(cfg_path.exists());
+    let reloaded = AppConfig::load_or_default(&cfg_path).expect("reload saved RON");
+    assert_eq!(reloaded.overlay.position_meters[2], preview_z);
+
+    // 9. Modify again and click Revert (x=512, y=660) -> restores staged to saved.
+    let renders_before_drag = app.render_stats().render_count;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 340.0, y: dist_y });
+    app.tick(t_save + Duration::from_millis(20), sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::UnappliedAndUnsaved);
+    assert_eq!(
+        app.render_stats().render_count,
+        renders_before_drag,
+        "non-visual Distance drag before release must not re-render notification card"
+    );
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 512.0, y: 660.0 });
+    app.tick(t_save + Duration::from_millis(40), sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::Saved);
+    assert_eq!(app.dashboard_state().staged.overlay.position_meters[2], preview_z);
+
+    // 10. Real notification arriving while preview is visible takes precedence cleanly.
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(99, "com.discord", "Discord", "Live", "Arrived during preview"),
+            icon: None,
+        },
+        t_save + Duration::from_millis(60),
+        sys,
+    );
+    assert_eq!(app.active_notification_id(), Some(NotificationId(99)));
+
+    // 11. Stale Hidden queued while tab closed is discarded on reopen (renderer stays active).
+    app.presenter_mut().dashboard_tab_active = false;
+    app.tick(t_save + Duration::from_millis(80), sys);
+    assert!(!app.dashboard_renderer_allocated());
+    app.presenter_mut().dashboard_events.push(DashboardEvent::Hidden);
+    app.presenter_mut().dashboard_tab_active = true;
+    app.tick(t_save + Duration::from_millis(600), sys);
+    assert!(app.dashboard_renderer_allocated());
+
+    // 12. Same-batch Save + Hidden commits Save before leaving the tab.
+    let t_batch = t_save + Duration::from_millis(620);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 400.0, y: dist_y });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 920.0, y: 660.0 });
+    app.presenter_mut().dashboard_events.push(DashboardEvent::Hidden);
+    app.tick(t_batch, sys);
+    assert!(!app.dashboard_renderer_allocated());
+    assert_eq!(app.dashboard_status(), PersistenceStatus::Saved);
+    let after_batch = AppConfig::load_or_default(&cfg_path).expect("reload after Save+Hidden");
+    assert_eq!(after_batch.overlay.position_meters[2], app.config().overlay.position_meters[2]);
+
+    // 13. Same-batch [Save, Revert] must commit the staged edit BEFORE reverting (arrival order).
+    app.presenter_mut().dashboard_tab_active = true;
+    app.tick(t_batch + Duration::from_millis(600), sys);
+    let expected_z = app.config().overlay.position_meters[2];
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 700.0, y: dist_y });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 920.0, y: 660.0 });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 512.0, y: 660.0 });
+    app.tick(t_batch + Duration::from_millis(620), sys);
+    let saved_after_save_then_revert =
+        AppConfig::load_or_default(&cfg_path).expect("reload after Save+Revert");
+    assert!(
+        saved_after_save_then_revert.overlay.position_meters[2] < expected_z - 0.1,
+        "Save followed by Revert in same batch must preserve the saved edit"
+    );
+
+    // 14. Save failure (directory path) surfaces SaveFailed accurately.
+    app.set_config_path(dir.clone());
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 920.0, y: 660.0 });
+    app.tick(t_batch + Duration::from_millis(640), sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::SaveFailed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dashboard_pose_drag_triggers_zero_notification_rerenders_and_restart_reverts_dirty_renderer() {
+    let now = Instant::now();
+    let sys = SystemTime::now();
+    let cfg = AppConfig::default().validated();
+    let mut app = NotificationApp::new(cfg.clone(), HeadlessPresenter::new_connected(), now);
+    app.presenter_mut().simulated_hmd_resolution = Some((648, 204));
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+
+    let t0 = now + Duration::from_secs(3);
+    app.tick(t0, sys);
+    let notif_renders_after_open = app.render_stats().render_count;
+
+    // Drag X, Y, Pitch, Yaw -> ZERO notification card re-renders!
+    for row in [0u32, 1, 3, 4] {
+        let y = 164.0 + row as f32 * 64.0 + 24.0;
+        app.presenter_mut()
+            .dashboard_events
+            .push(DashboardEvent::PointerDown { x: 420.0, y });
+        app.tick(t0 + Duration::from_millis(20 * (row as u64 + 1)), sys);
+    }
+    assert_eq!(
+        app.render_stats().render_count,
+        notif_renders_after_open,
+        "pose slider drags must never re-render the notification card"
+    );
+
+    // Edit Text Scale (visual slider on Appearance tab) without Apply, then simulate SteamVR quit.
+    let t_tab = t0 + Duration::from_millis(120);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 400.0, y: 112.0 });
+    app.tick(t_tab, sys);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 750.0, y: 188.0 });
+    app.tick(t_tab + Duration::from_millis(20), sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::UnappliedAndUnsaved);
+
+    app.presenter_mut().simulate_quit = true;
+    app.tick(t_tab + Duration::from_secs(3), sys);
+    assert!(!app.dashboard_renderer_allocated());
+    assert_eq!(app.config().overlay.text_scale, cfg.overlay.text_scale);
+
+    // Reconnect SteamVR at the same HMD resolution and ensure rendering succeeds cleanly.
+    app.tick(t_tab + Duration::from_secs(6), sys);
+    assert!(app.presenter().connected);
+    assert_eq!(app.renderer().dimensions(), (648, 204));
 }

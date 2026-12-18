@@ -1,0 +1,2128 @@
+//! Standable-style SteamVR Dashboard settings UI rendered on the CPU via NexaEngine Embedded
+//! (`nexa-render-core` + `nexa-render-cpu`).
+//!
+//! Architecture & memory guarantees:
+//! - [`DashboardState`] is always resident (holds the `staged` draft) so unapplied edits
+//!   survive switching tabs without writing to disk.
+//! - [`DashboardRenderer`] owns the `1024×720` pixel buffers + `RenderWorld` + `PreparedText`
+//!   (~`8.7 MiB` active including `nexa-render-cpu`'s `LinearBand`) and is constructed **lazily**
+//!   only when the SteamVR dashboard tab is actively focused, then dropped immediately (`None`)
+//!   when leaving the tab or closing the dashboard (releasing renderer buffers; only the tiny
+//!   `DashboardState` + `64 KiB` SteamVR taskbar thumbnail remain while connected).
+//! - Strictly reactive: `render()` is called ONLY when `DashboardAction::should_render_dashboard`
+//!   is `true`. Staring at the open panel without moving the laser performs 0 renders / 0 uploads.
+//! - Static AOT control tables (`enum ControlId`, zero `dyn`, zero `TypeId`/`Any`).
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use nexa_render_core::{
+    Bounds, DamageRect, OutputSelector, PaintKey, PanelInstance, PanelStyle, RenderNodeId,
+    RenderOutputId, RenderWorld, SpatialRecord, TextAlign, TextInstance, TextRunHandle, TextStyle,
+    ViewData, VisualState,
+};
+use nexa_render_cpu::{PreparedText, TexturePixelMirror, render_frame_with_background};
+
+use crate::config::{AppConfig, PrivacyMode};
+use crate::ui::layout::PixelRect;
+use crate::vr::DashboardEvent;
+
+pub const DASHBOARD_WIDTH: u32 = 1024;
+pub const DASHBOARD_HEIGHT: u32 = 720;
+
+const CARD_PAD: u32 = 6;
+const CARD_CORNER_RADIUS: f32 = 24.0;
+
+// Visual palette matching the WCAG AAA dark translucent notification card.
+const BG_TOP: [f32; 4] = [0.008, 0.012, 0.022, 1.0];
+const BG_BOTTOM: [f32; 4] = [0.005, 0.008, 0.014, 1.0];
+const CARD_RIM_TOP: [u8; 3] = [110, 138, 184];
+const CARD_RIM_BOTTOM: [u8; 3] = [44, 58, 82];
+
+const SURFACE_PANEL: [f32; 4] = [0.018, 0.026, 0.044, 1.0];
+const SURFACE_HOVER: [f32; 4] = [0.032, 0.048, 0.080, 1.0];
+const TRACK_BG: [f32; 4] = [0.030, 0.042, 0.068, 1.0];
+const ACCENT_TOP: [f32; 4] = [0.12, 0.36, 0.92, 1.0];
+const ACCENT_BOTTOM: [f32; 4] = [0.08, 0.24, 0.72, 1.0];
+const ACCENT_HOVER_TOP: [f32; 4] = [0.18, 0.46, 1.0, 1.0];
+const ACCENT_HOVER_BOTTOM: [f32; 4] = [0.11, 0.32, 0.84, 1.0];
+const SAVE_TOP: [f32; 4] = [0.04, 0.46, 0.24, 1.0];
+const SAVE_BOTTOM: [f32; 4] = [0.02, 0.32, 0.16, 1.0];
+const SAVE_HOVER_TOP: [f32; 4] = [0.06, 0.58, 0.32, 1.0];
+const SAVE_HOVER_BOTTOM: [f32; 4] = [0.03, 0.42, 0.22, 1.0];
+const BORDER_SUBTLE: [f32; 4] = [0.14, 0.20, 0.32, 0.70];
+const BORDER_ACTIVE: [f32; 4] = [0.38, 0.62, 1.0, 0.90];
+const THUMB_COLOR: [f32; 4] = [0.92, 0.96, 1.0, 1.0];
+const DIVIDER_COLOR: [f32; 4] = [0.055, 0.078, 0.12, 1.0];
+
+const STATUS_SAVED_DOT: [f32; 4] = [0.08, 0.72, 0.32, 1.0];
+const STATUS_APPLIED_DOT: [f32; 4] = [0.12, 0.54, 0.98, 1.0];
+const STATUS_UNAPPLIED_DOT: [f32; 4] = [0.95, 0.52, 0.04, 1.0];
+const STATUS_ERROR_DOT: [f32; 4] = [0.92, 0.10, 0.10, 1.0];
+
+const TEXT_PRIMARY: [u8; 4] = [248, 251, 255, 255];
+const TEXT_MUTED: [u8; 4] = [166, 184, 210, 255];
+const TEXT_ACCENT: [u8; 4] = [138, 192, 255, 255];
+const TEXT_SAVED: [u8; 4] = [110, 236, 162, 255];
+const TEXT_APPLIED: [u8; 4] = [130, 206, 255, 255];
+const TEXT_UNAPPLIED: [u8; 4] = [255, 196, 102, 255];
+const TEXT_ERROR: [u8; 4] = [255, 128, 128, 255];
+
+/// Active tab inside the SteamVR Dashboard settings panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardTab {
+    #[default]
+    Placement,
+    Appearance,
+}
+
+/// Unambiguous 4-state Apply / Save indicator displayed in the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistenceStatus {
+    /// `staged == active && active == saved`
+    Saved,
+    /// `staged == active && active != saved` (active this session; not yet written to disk)
+    AppliedNotSaved,
+    /// `staged != active` (edits affect live preview only until Apply or Save is clicked)
+    UnappliedAndUnsaved,
+    /// Last explicit Save attempt failed to write `vr-notifications.ron`.
+    SaveFailed,
+}
+
+impl PersistenceStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Saved => "Saved to disk",
+            Self::AppliedNotSaved => "Applied — NOT saved to disk",
+            Self::UnappliedAndUnsaved => "Unapplied & unsaved (preview only)",
+            Self::SaveFailed => "Save failed — NOT saved to disk",
+        }
+    }
+
+    const fn dot_color(self) -> [f32; 4] {
+        match self {
+            Self::Saved => STATUS_SAVED_DOT,
+            Self::AppliedNotSaved => STATUS_APPLIED_DOT,
+            Self::UnappliedAndUnsaved => STATUS_UNAPPLIED_DOT,
+            Self::SaveFailed => STATUS_ERROR_DOT,
+        }
+    }
+
+    const fn text_color(self) -> [u8; 4] {
+        match self {
+            Self::Saved => TEXT_SAVED,
+            Self::AppliedNotSaved => TEXT_APPLIED,
+            Self::UnappliedAndUnsaved => TEXT_UNAPPLIED,
+            Self::SaveFailed => TEXT_ERROR,
+        }
+    }
+}
+
+/// Static identifiers for every interactive control in the dashboard panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlId {
+    // Tabs (always visible)
+    TabPlacement,
+    TabAppearance,
+    // Placement sliders (6)
+    SliderPosX,
+    SliderPosY,
+    SliderDistance,
+    SliderPitch,
+    SliderYaw,
+    SliderGuiWidth,
+    // Placement quick anchor presets (4)
+    PresetTop,
+    PresetCenter,
+    PresetBottom,
+    PresetBottomLeft,
+    // Appearance sliders (5)
+    SliderTextScale,
+    SliderOpacity,
+    SliderCurvature,
+    SliderSharpness,
+    SliderDuration,
+    // Appearance toggles (3)
+    ToggleAutoPpd,
+    ToggleDnd,
+    TogglePrivacy,
+    // Persistent footer buttons (5)
+    FooterPreview,
+    FooterRevert,
+    FooterDefaults,
+    FooterApply,
+    FooterSave,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderSpec {
+    id: ControlId,
+    label: &'static str,
+    min: f32,
+    max: f32,
+    step: f32,
+    hit_rect: PixelRect,
+    track_rect: PixelRect,
+    label_rect: PixelRect,
+    value_rect: PixelRect,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ButtonSpec {
+    id: ControlId,
+    label: &'static str,
+    rect: PixelRect,
+}
+
+const MAX_SLIDER_ROWS: usize = 6;
+const MAX_SUB_BUTTONS: usize = 4;
+
+// Header tabs (y = 88..136).
+const TAB_PLACEMENT_BTN: ButtonSpec = ButtonSpec {
+    id: ControlId::TabPlacement,
+    label: "Placement & Size",
+    rect: PixelRect { x: 40, y: 92, w: 256, h: 46 },
+};
+const TAB_APPEARANCE_BTN: ButtonSpec = ButtonSpec {
+    id: ControlId::TabAppearance,
+    label: "Appearance & Behavior",
+    rect: PixelRect { x: 308, y: 92, w: 296, h: 46 },
+};
+
+const fn slider_row(
+    row: u32,
+    id: ControlId,
+    label: &'static str,
+    min: f32,
+    max: f32,
+    step: f32,
+) -> SliderSpec {
+    let y = 164 + row * 64;
+    SliderSpec {
+        id,
+        label,
+        min,
+        max,
+        step,
+        hit_rect: PixelRect { x: 300, y: y + 4, w: 540, h: 44 },
+        track_rect: PixelRect { x: 312, y: y + 20, w: 516, h: 12 },
+        label_rect: PixelRect { x: 44, y: y + 8, w: 248, h: 36 },
+        value_rect: PixelRect { x: 850, y: y + 8, w: 130, h: 36 },
+    }
+}
+
+const PLACEMENT_SLIDERS: [SliderSpec; 6] = [
+    slider_row(0, ControlId::SliderPosX, "Horizontal (X)", -1.20, 1.20, 0.02),
+    slider_row(1, ControlId::SliderPosY, "Vertical (Y)", -0.70, 0.70, 0.02),
+    slider_row(2, ControlId::SliderDistance, "Distance", 0.50, 3.00, 0.05),
+    slider_row(3, ControlId::SliderPitch, "Pitch Tilt", -35.0, 35.0, 1.0),
+    slider_row(4, ControlId::SliderYaw, "Yaw Angle", -45.0, 45.0, 1.0),
+    slider_row(5, ControlId::SliderGuiWidth, "GUI Width", 0.25, 1.20, 0.01),
+];
+
+const PLACEMENT_PRESETS: [ButtonSpec; 4] = [
+    ButtonSpec {
+        id: ControlId::PresetTop,
+        label: "Top",
+        rect: PixelRect { x: 44, y: 556, w: 224, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::PresetCenter,
+        label: "Center",
+        rect: PixelRect { x: 282, y: 556, w: 224, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::PresetBottom,
+        label: "Bottom",
+        rect: PixelRect { x: 520, y: 556, w: 224, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::PresetBottomLeft,
+        label: "Bottom-Left",
+        rect: PixelRect { x: 758, y: 556, w: 222, h: 46 },
+    },
+];
+
+const APPEARANCE_SLIDERS: [SliderSpec; 5] = [
+    slider_row(0, ControlId::SliderTextScale, "Text Scale", 0.80, 1.50, 0.05),
+    slider_row(1, ControlId::SliderOpacity, "Opacity", 0.30, 1.00, 0.02),
+    slider_row(2, ControlId::SliderCurvature, "Curvature", 0.00, 0.60, 0.01),
+    slider_row(3, ControlId::SliderSharpness, "Sharpness (CAS)", 0.00, 1.00, 0.05),
+    slider_row(4, ControlId::SliderDuration, "Display Duration", 2.0, 15.0, 0.5),
+];
+
+const APPEARANCE_TOGGLES: [ButtonSpec; 3] = [
+    ButtonSpec {
+        id: ControlId::ToggleAutoPpd,
+        label: "Auto HMD PPD: ON",
+        rect: PixelRect { x: 44, y: 500, w: 296, h: 52 },
+    },
+    ButtonSpec {
+        id: ControlId::ToggleDnd,
+        label: "Do Not Disturb: OFF",
+        rect: PixelRect { x: 364, y: 500, w: 296, h: 52 },
+    },
+    ButtonSpec {
+        id: ControlId::TogglePrivacy,
+        label: "Privacy: Off",
+        rect: PixelRect { x: 684, y: 500, w: 296, h: 52 },
+    },
+];
+
+// Persistent footer bar (y = 626..696).
+const FOOTER_BUTTONS: [ButtonSpec; 5] = [
+    ButtonSpec {
+        id: ControlId::FooterPreview,
+        label: "Preview: ON",
+        rect: PixelRect { x: 44, y: 636, w: 176, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::FooterRevert,
+        label: "Revert",
+        rect: PixelRect { x: 452, y: 636, w: 120, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::FooterDefaults,
+        label: "Defaults",
+        rect: PixelRect { x: 584, y: 636, w: 132, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::FooterApply,
+        label: "Apply",
+        rect: PixelRect { x: 728, y: 636, w: 120, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::FooterSave,
+        label: "Save",
+        rect: PixelRect { x: 860, y: 636, w: 120, h: 48 },
+    },
+];
+
+const STATUS_BADGE_RECT: PixelRect = PixelRect { x: 566, y: 24, w: 414, h: 42 };
+const STATUS_DOT_RECT: PixelRect = PixelRect { x: 48, y: 36, w: 14, h: 14 };
+const STATUS_TEXT_RECT: PixelRect = PixelRect { x: 70, y: 24, w: 360, h: 36 };
+const TITLE_TEXT_RECT: PixelRect = PixelRect { x: 44, y: 20, w: 420, h: 44 };
+const SUBTITLE_TEXT_RECT: PixelRect = PixelRect { x: 44, y: 58, w: 508, h: 26 };
+
+/// Actions returned by [`DashboardState::handle_event`] to drive minimal reactive updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DashboardAction {
+    /// Pose/width/opacity/curvature changed in `staged` (zero notif card re-render needed).
+    pub preview_xform_changed: bool,
+    /// Rasterized visual appearance changed in `staged` (`text_scale`, `sharpen_strength`, etc.).
+    pub preview_visual_changed: bool,
+    /// `Preview` toggle flipped ON/OFF.
+    pub preview_toggled: bool,
+    /// User released a slider after changing distance or GUI width (defer HMD PPD resize until up).
+    pub hmd_resize_pending: bool,
+    /// User clicked `Apply` (promote `staged` -> `active` in memory, zero disk write).
+    pub apply_requested: bool,
+    /// User clicked `Save` (promote `staged` -> `active` AND write RON atomically).
+    pub save_requested: bool,
+    /// User clicked `Revert` (restore `staged` <- `saved`).
+    pub revert_requested: bool,
+    /// Re-render and submit the dashboard overlay image once.
+    pub should_render_dashboard: bool,
+}
+
+/// Lightweight, always-resident dashboard interaction state (plus `staged` `AppConfig` draft).
+///
+/// Never allocates pixel buffers and never writes to disk automatically.
+#[derive(Debug, Clone)]
+pub struct DashboardState {
+    pub active: bool,
+    pub tab: DashboardTab,
+    pub preview_enabled: bool,
+    pub last_save_error: bool,
+    pub staged: AppConfig,
+    hovered: Option<ControlId>,
+    dragging: Option<ControlId>,
+    hmd_resize_dirty: bool,
+    needs_render: bool,
+}
+
+impl DashboardState {
+    pub fn new(initial: &AppConfig) -> Self {
+        Self {
+            active: false,
+            tab: DashboardTab::Placement,
+            preview_enabled: true,
+            last_save_error: false,
+            staged: initial.clone(),
+            hovered: None,
+            dragging: None,
+            hmd_resize_dirty: false,
+            needs_render: true,
+        }
+    }
+
+    pub fn hovered(&self) -> Option<ControlId> {
+        self.hovered
+    }
+
+    pub fn dragging(&self) -> Option<ControlId> {
+        self.dragging
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.needs_render = true;
+    }
+
+    pub fn take_needs_render(&mut self) -> bool {
+        std::mem::replace(&mut self.needs_render, false)
+    }
+
+    /// Compute the unambiguous footer persistence banner from actual config equality.
+    pub fn status(&self, active: &AppConfig, saved: &AppConfig) -> PersistenceStatus {
+        if self.last_save_error {
+            PersistenceStatus::SaveFailed
+        } else if !configs_match(&self.staged, active) {
+            PersistenceStatus::UnappliedAndUnsaved
+        } else if !configs_match(active, saved) {
+            PersistenceStatus::AppliedNotSaved
+        } else {
+            PersistenceStatus::Saved
+        }
+    }
+
+    /// Reset transient pointer/hover state on tab exit without discarding `staged` draft edits.
+    pub fn on_leave_tab(&mut self) {
+        self.active = false;
+        self.hovered = None;
+        self.dragging = None;
+        self.hmd_resize_dirty = false;
+    }
+
+    pub fn on_enter_tab(&mut self) {
+        self.active = true;
+        self.hovered = None;
+        self.dragging = None;
+        self.needs_render = true;
+    }
+
+    /// Process one pointer event strictly reactively.
+    pub fn handle_event(&mut self, event: DashboardEvent) -> DashboardAction {
+        let mut action = DashboardAction::default();
+
+        match event {
+            DashboardEvent::Shown => {
+                self.on_enter_tab();
+                action.should_render_dashboard = true;
+            }
+            DashboardEvent::Hidden => {
+                self.on_leave_tab();
+            }
+            DashboardEvent::PointerLeave => {
+                if self.hovered.take().is_some() {
+                    self.needs_render = true;
+                }
+                if self.dragging.take().is_some() {
+                    if self.hmd_resize_dirty {
+                        self.hmd_resize_dirty = false;
+                        if self.staged.overlay.auto_match_hmd_ppd {
+                            action.hmd_resize_pending = true;
+                        }
+                    }
+                    self.needs_render = true;
+                }
+            }
+            DashboardEvent::PointerMove { x, y } => {
+                if let Some(drag_id) = self.dragging {
+                    self.apply_slider_drag(drag_id, x, &mut action);
+                } else {
+                    let hit = self.hit_test(x, y);
+                    if hit != self.hovered {
+                        self.hovered = hit;
+                        self.needs_render = true;
+                    }
+                }
+            }
+            DashboardEvent::PointerDown { x, y } => {
+                // Always clear any stale drag state if a prior PointerUp/PointerLeave was dropped.
+                if self.dragging.take().is_some() {
+                    if self.hmd_resize_dirty {
+                        self.hmd_resize_dirty = false;
+                        if self.staged.overlay.auto_match_hmd_ppd {
+                            action.hmd_resize_pending = true;
+                        }
+                    }
+                    self.needs_render = true;
+                }
+                let hit = self.hit_test(x, y);
+                if hit != self.hovered {
+                    self.hovered = hit;
+                    self.needs_render = true;
+                }
+                if let Some(id) = hit {
+                    if is_slider(id) {
+                        self.dragging = Some(id);
+                        self.needs_render = true;
+                        self.apply_slider_drag(id, x, &mut action);
+                    } else {
+                        self.activate_button(id, &mut action);
+                    }
+                }
+            }
+            DashboardEvent::PointerUp { x, y } => {
+                if self.dragging.take().is_some() {
+                    if self.hmd_resize_dirty {
+                        self.hmd_resize_dirty = false;
+                        if self.staged.overlay.auto_match_hmd_ppd {
+                            action.hmd_resize_pending = true;
+                        }
+                    }
+                    self.hovered = self.hit_test(x, y);
+                    self.needs_render = true;
+                }
+            }
+        }
+
+        if self.needs_render {
+            action.should_render_dashboard = true;
+        }
+        action
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<ControlId> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if contains_f32(TAB_PLACEMENT_BTN.rect, x, y) {
+            return Some(ControlId::TabPlacement);
+        }
+        if contains_f32(TAB_APPEARANCE_BTN.rect, x, y) {
+            return Some(ControlId::TabAppearance);
+        }
+        for btn in FOOTER_BUTTONS {
+            if contains_f32(btn.rect, x, y) {
+                return Some(btn.id);
+            }
+        }
+        match self.tab {
+            DashboardTab::Placement => {
+                for s in PLACEMENT_SLIDERS {
+                    if contains_f32(s.hit_rect, x, y) {
+                        return Some(s.id);
+                    }
+                }
+                for btn in PLACEMENT_PRESETS {
+                    if contains_f32(btn.rect, x, y) {
+                        return Some(btn.id);
+                    }
+                }
+            }
+            DashboardTab::Appearance => {
+                for s in APPEARANCE_SLIDERS {
+                    if contains_f32(s.hit_rect, x, y) {
+                        return Some(s.id);
+                    }
+                }
+                for btn in APPEARANCE_TOGGLES {
+                    if contains_f32(btn.rect, x, y) {
+                        return Some(btn.id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_slider_drag(&mut self, id: ControlId, x: f32, action: &mut DashboardAction) {
+        if !x.is_finite() {
+            return;
+        }
+        let Some(spec) = slider_spec(id) else {
+            return;
+        };
+        let t = ((x - spec.track_rect.x as f32) / spec.track_rect.w as f32).clamp(0.0, 1.0);
+        let raw = spec.min + t * (spec.max - spec.min);
+        let snapped = snap_value(raw, spec.min, spec.max, spec.step);
+        if !snapped.is_finite() {
+            return;
+        }
+        let current = read_slider_value(&self.staged, id);
+        if (snapped - current).abs() < 1e-4 {
+            return;
+        }
+        write_slider_value(&mut self.staged, id, snapped);
+        self.last_save_error = false;
+        self.needs_render = true;
+
+        match id {
+            ControlId::SliderPitch | ControlId::SliderYaw | ControlId::SliderCurvature => {
+                action.preview_xform_changed = true;
+            }
+            ControlId::SliderPosX
+            | ControlId::SliderPosY
+            | ControlId::SliderDistance
+            | ControlId::SliderGuiWidth => {
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    self.hmd_resize_dirty = true;
+                }
+            }
+            ControlId::SliderOpacity => {
+                action.preview_xform_changed = true;
+                if self.staged.overlay.premultiplied_alpha {
+                    action.preview_visual_changed = true;
+                }
+            }
+            ControlId::SliderTextScale | ControlId::SliderSharpness => {
+                action.preview_visual_changed = true;
+            }
+            ControlId::SliderDuration => {}
+            _ => {}
+        }
+    }
+
+    fn activate_button(&mut self, id: ControlId, action: &mut DashboardAction) {
+        match id {
+            ControlId::TabPlacement => {
+                if self.tab != DashboardTab::Placement {
+                    self.tab = DashboardTab::Placement;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::TabAppearance => {
+                if self.tab != DashboardTab::Appearance {
+                    self.tab = DashboardTab::Appearance;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::PresetTop => {
+                self.staged.overlay.position_meters = [0.0, 0.24, -1.15];
+                self.staged.overlay.pitch_deg = -10.0;
+                self.staged.overlay.yaw_deg = 0.0;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::PresetCenter => {
+                self.staged.overlay.position_meters = [0.0, 0.0, -1.15];
+                self.staged.overlay.pitch_deg = 0.0;
+                self.staged.overlay.yaw_deg = 0.0;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::PresetBottom => {
+                self.staged.overlay.position_meters = [0.0, -0.18, -1.15];
+                self.staged.overlay.pitch_deg = 8.0;
+                self.staged.overlay.yaw_deg = 0.0;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::PresetBottomLeft => {
+                self.staged.overlay.position_meters = [-0.34, -0.20, -1.20];
+                self.staged.overlay.pitch_deg = 8.0;
+                self.staged.overlay.yaw_deg = 16.0;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::ToggleAutoPpd => {
+                self.staged.overlay.auto_match_hmd_ppd = !self.staged.overlay.auto_match_hmd_ppd;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.hmd_resize_pending = true;
+                action.preview_visual_changed = true;
+            }
+            ControlId::ToggleDnd => {
+                self.staged.behavior.do_not_disturb = !self.staged.behavior.do_not_disturb;
+                self.last_save_error = false;
+                self.needs_render = true;
+            }
+            ControlId::TogglePrivacy => {
+                self.staged.behavior.privacy_mode = match self.staged.behavior.privacy_mode {
+                    PrivacyMode::Off => PrivacyMode::HideBody,
+                    PrivacyMode::HideBody => PrivacyMode::HideTitleAndBody,
+                    PrivacyMode::HideTitleAndBody => PrivacyMode::Off,
+                };
+                self.last_save_error = false;
+                self.needs_render = true;
+            }
+            ControlId::FooterPreview => {
+                self.preview_enabled = !self.preview_enabled;
+                self.needs_render = true;
+                action.preview_toggled = true;
+            }
+            ControlId::FooterRevert => {
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.revert_requested = true;
+            }
+            ControlId::FooterDefaults => {
+                let defaults = AppConfig::default().validated();
+                self.staged.overlay = defaults.overlay;
+                self.staged.behavior.display_duration_ms = defaults.behavior.display_duration_ms;
+                self.staged.behavior.do_not_disturb = defaults.behavior.do_not_disturb;
+                self.staged.behavior.privacy_mode = defaults.behavior.privacy_mode;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                action.preview_visual_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::FooterApply => {
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.apply_requested = true;
+            }
+            ControlId::FooterSave => {
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.save_requested = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[inline]
+fn contains_f32(r: PixelRect, x: f32, y: f32) -> bool {
+    x >= r.x as f32 && x <= (r.x + r.w) as f32 && y >= r.y as f32 && y <= (r.y + r.h) as f32
+}
+
+#[inline]
+fn is_slider(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::SliderPosX
+            | ControlId::SliderPosY
+            | ControlId::SliderDistance
+            | ControlId::SliderPitch
+            | ControlId::SliderYaw
+            | ControlId::SliderGuiWidth
+            | ControlId::SliderTextScale
+            | ControlId::SliderOpacity
+            | ControlId::SliderCurvature
+            | ControlId::SliderSharpness
+            | ControlId::SliderDuration
+    )
+}
+
+fn slider_spec(id: ControlId) -> Option<&'static SliderSpec> {
+    PLACEMENT_SLIDERS
+        .iter()
+        .chain(APPEARANCE_SLIDERS.iter())
+        .find(|s| s.id == id)
+}
+
+#[inline]
+fn snap_value(raw: f32, min: f32, max: f32, step: f32) -> f32 {
+    let min_d = f64::from(min);
+    let max_d = f64::from(max);
+    let step_d = f64::from(step);
+    let steps = ((f64::from(raw) - min_d) / step_d).round();
+    let snapped = (min_d + steps * step_d).clamp(min_d, max_d);
+    // Round to 4 decimals in f64 to eliminate binary-float residue (e.g. `1.1500001 != 1.15`).
+    ((snapped * 10_000.0).round() / 10_000.0) as f32
+}
+
+fn read_slider_value(cfg: &AppConfig, id: ControlId) -> f32 {
+    match id {
+        ControlId::SliderPosX => cfg.overlay.position_meters[0],
+        ControlId::SliderPosY => cfg.overlay.position_meters[1],
+        ControlId::SliderDistance => (-cfg.overlay.position_meters[2]).clamp(0.50, 3.00),
+        ControlId::SliderPitch => cfg.overlay.pitch_deg,
+        ControlId::SliderYaw => cfg.overlay.yaw_deg,
+        ControlId::SliderGuiWidth => cfg.overlay.physical_width_meters,
+        ControlId::SliderTextScale => cfg.overlay.text_scale,
+        ControlId::SliderOpacity => cfg.overlay.opacity,
+        ControlId::SliderCurvature => cfg.overlay.curvature,
+        ControlId::SliderSharpness => cfg.overlay.sharpen_strength,
+        ControlId::SliderDuration => (cfg.behavior.display_duration_ms as f32) / 1000.0,
+        _ => 0.0,
+    }
+}
+
+fn write_slider_value(cfg: &mut AppConfig, id: ControlId, val: f32) {
+    match id {
+        ControlId::SliderPosX => cfg.overlay.position_meters[0] = val,
+        ControlId::SliderPosY => cfg.overlay.position_meters[1] = val,
+        ControlId::SliderDistance => cfg.overlay.position_meters[2] = -val,
+        ControlId::SliderPitch => cfg.overlay.pitch_deg = val,
+        ControlId::SliderYaw => cfg.overlay.yaw_deg = val,
+        ControlId::SliderGuiWidth => cfg.overlay.physical_width_meters = val,
+        ControlId::SliderTextScale => cfg.overlay.text_scale = val,
+        ControlId::SliderOpacity => cfg.overlay.opacity = val,
+        ControlId::SliderCurvature => cfg.overlay.curvature = val,
+        ControlId::SliderSharpness => cfg.overlay.sharpen_strength = val,
+        ControlId::SliderDuration => {
+            cfg.behavior.display_duration_ms = (val * 1000.0).round() as u64;
+        }
+        _ => {}
+    }
+}
+
+fn format_slider_value_into(id: ControlId, val: f32, out: &mut String) {
+    out.clear();
+    match id {
+        ControlId::SliderPosX | ControlId::SliderPosY => {
+            let _ = write!(out, "{val:+.2} m");
+        }
+        ControlId::SliderDistance | ControlId::SliderGuiWidth => {
+            let _ = write!(out, "{val:.2} m");
+        }
+        ControlId::SliderPitch | ControlId::SliderYaw => {
+            let _ = write!(out, "{val:+.0}°");
+        }
+        ControlId::SliderTextScale => {
+            let _ = write!(out, "{val:.2}×");
+        }
+        ControlId::SliderOpacity => {
+            let pct = (val * 100.0).round() as i32;
+            let _ = write!(out, "{pct}%");
+        }
+        ControlId::SliderCurvature | ControlId::SliderSharpness => {
+            let _ = write!(out, "{val:.2}");
+        }
+        ControlId::SliderDuration => {
+            let _ = write!(out, "{val:.1} s");
+        }
+        _ => {}
+    }
+}
+
+/// Exact comparison of dashboard-editable settings (float tolerance avoids spurious mismatch).
+pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
+    let ao = &a.overlay;
+    let bo = &b.overlay;
+    let eq_f = |x: f32, y: f32| (x - y).abs() < 1e-4;
+    ao.width_px == bo.width_px
+        && ao.height_px == bo.height_px
+        && eq_f(ao.physical_width_meters, bo.physical_width_meters)
+        && eq_f(ao.position_meters[0], bo.position_meters[0])
+        && eq_f(ao.position_meters[1], bo.position_meters[1])
+        && eq_f(ao.position_meters[2], bo.position_meters[2])
+        && eq_f(ao.pitch_deg, bo.pitch_deg)
+        && eq_f(ao.yaw_deg, bo.yaw_deg)
+        && eq_f(ao.curvature, bo.curvature)
+        && eq_f(ao.opacity, bo.opacity)
+        && eq_f(ao.corner_radius_px, bo.corner_radius_px)
+        && ao.premultiplied_alpha == bo.premultiplied_alpha
+        && ao.auto_match_hmd_ppd == bo.auto_match_hmd_ppd
+        && eq_f(ao.ppd_oversample, bo.ppd_oversample)
+        && eq_f(ao.sharpen_strength, bo.sharpen_strength)
+        && eq_f(ao.text_scale, bo.text_scale)
+        && ao.fade_in_ms == bo.fade_in_ms
+        && ao.fade_out_ms == bo.fade_out_ms
+        && a.behavior.display_duration_ms == b.behavior.display_duration_ms
+        && a.behavior.do_not_disturb == b.behavior.do_not_disturb
+        && a.behavior.privacy_mode == b.behavior.privacy_mode
+}
+
+/// Snapshot of the last rendered dashboard UI state so subsequent reactive updates compute
+/// exact [`DamageRect`]s and skip untouched controls (zero `RenderWorld` churn, ~20x smaller blit).
+#[derive(Debug, Clone, Copy)]
+struct DashboardSnapshot {
+    valid: bool,
+    tab: DashboardTab,
+    hovered: Option<ControlId>,
+    dragging: Option<ControlId>,
+    status: PersistenceStatus,
+    target_res: (u32, u32),
+    auto_ppd: bool,
+    dnd: bool,
+    privacy: PrivacyMode,
+    preview_enabled: bool,
+    unapplied: bool,
+    unsaved: bool,
+    save_error: bool,
+    slider_vals: [f32; MAX_SLIDER_ROWS],
+}
+
+impl Default for DashboardSnapshot {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            tab: DashboardTab::Placement,
+            hovered: None,
+            dragging: None,
+            status: PersistenceStatus::Saved,
+            target_res: (0, 0),
+            auto_ppd: true,
+            dnd: false,
+            privacy: PrivacyMode::Off,
+            preview_enabled: true,
+            unapplied: false,
+            unsaved: false,
+            save_error: false,
+            slider_vals: [0.0; MAX_SLIDER_ROWS],
+        }
+    }
+}
+
+/// Lazy CPU-rendered SteamVR Dashboard settings surface (`1024×720` RGBA8).
+///
+/// Created ONLY while the user is actively looking at the `VR Notifications` dashboard tab
+/// and dropped (`None`) immediately on exit (releasing ~8.7 MiB active renderer buffers).
+pub struct DashboardRenderer {
+    world: RenderWorld,
+    textures: TexturePixelMirror,
+    prepared_text: PreparedText,
+    view: ViewData,
+
+    // Persistent nodes updated in-place on reactive redraws.
+    subtitle_run: TextRunHandle,
+    status_dot_node: RenderNodeId,
+    status_text_node: RenderNodeId,
+    status_text_run: TextRunHandle,
+
+    tab_nodes: [RenderNodeId; 2],
+    slider_track_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
+    slider_fill_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
+    slider_thumb_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
+    slider_label_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
+    slider_value_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
+    slider_label_runs: [TextRunHandle; MAX_SLIDER_ROWS],
+    slider_value_runs: [TextRunHandle; MAX_SLIDER_ROWS],
+
+    sub_btn_nodes: [RenderNodeId; MAX_SUB_BUTTONS],
+    sub_btn_text_nodes: [RenderNodeId; MAX_SUB_BUTTONS],
+    sub_btn_runs: [TextRunHandle; MAX_SUB_BUTTONS],
+
+    footer_btn_nodes: [RenderNodeId; 5],
+    footer_btn_runs: [TextRunHandle; 5],
+
+    // Preallocated pixel, damage-rect & formatting scratch buffers (zero per-render allocations).
+    cpu_words: Vec<u32>,
+    rgba_out: Vec<u8>,
+    damage: Vec<DamageRect>,
+    scratch_val: String,
+    prev: DashboardSnapshot,
+}
+
+impl Default for DashboardRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DashboardRenderer {
+    pub fn new() -> Self {
+        let mut world = RenderWorld::new();
+        let pixel_count = (DASHBOARD_WIDTH as usize) * (DASHBOARD_HEIGHT as usize);
+
+        // Background panel (hard-edged inside card; rounded AA corners applied in swizzle).
+        let bg_rect = PixelRect {
+            x: CARD_PAD,
+            y: CARD_PAD,
+            w: DASHBOARD_WIDTH - CARD_PAD * 2,
+            h: DASHBOARD_HEIGHT - CARD_PAD * 2,
+        };
+        let bg_node = world.create_node(spatial_from_rect(bg_rect, true));
+        world.set_panel(
+            bg_node,
+            PanelInstance {
+                style: PanelStyle {
+                    radius: PanelStyle::HARD_EDGE_RADIUS,
+                    top_color: BG_TOP,
+                    bottom_color: BG_BOTTOM,
+                    state: VisualState::Unfocused,
+                    border_top_sides: None,
+                    border_bottom: None,
+                },
+                paint_key: PaintKey { order: 0, layer: 0 },
+            },
+        );
+
+        // Title & subtitle.
+        let title_node = world.create_node(spatial_from_rect(TITLE_TEXT_RECT, true));
+        let title_run = world.create_text_run(Arc::from("VR Notifications"));
+        world.set_text(
+            title_node,
+            TextInstance {
+                run: title_run,
+                style: TextStyle {
+                    font_size: 30.0,
+                    color: TEXT_PRIMARY,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 1, layer: 0 },
+            },
+        );
+        let subtitle_node = world.create_node(spatial_from_rect(SUBTITLE_TEXT_RECT, true));
+        let subtitle_run = world.create_text_run(Arc::from(
+            "Headset-relative settings · Reactive CPU UI",
+        ));
+        world.set_text(
+            subtitle_node,
+            TextInstance {
+                run: subtitle_run,
+                style: TextStyle {
+                    font_size: 16.0,
+                    color: TEXT_MUTED,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 2, layer: 0 },
+            },
+        );
+
+        // Unambiguous persistence badge in top-right header.
+        let badge_bg = STATUS_BADGE_RECT;
+        let badge_node = world.create_node(spatial_from_rect(badge_bg, true));
+        world.set_panel(
+            badge_node,
+            PanelInstance {
+                style: PanelStyle {
+                    radius: 21.0,
+                    top_color: SURFACE_PANEL,
+                    bottom_color: SURFACE_PANEL,
+                    state: VisualState::Unfocused,
+                    border_top_sides: Some(BORDER_SUBTLE),
+                    border_bottom: Some(BORDER_SUBTLE),
+                },
+                paint_key: PaintKey { order: 3, layer: 0 },
+            },
+        );
+        let status_dot_node = world.create_node(spatial_from_rect(
+            PixelRect {
+                x: badge_bg.x + 18,
+                y: badge_bg.y + 14,
+                w: STATUS_DOT_RECT.w,
+                h: STATUS_DOT_RECT.h,
+            },
+            true,
+        ));
+        let status_text_node = world.create_node(spatial_from_rect(
+            PixelRect {
+                x: badge_bg.x + 40,
+                y: badge_bg.y + 2,
+                w: badge_bg.w - 52,
+                h: STATUS_TEXT_RECT.h,
+            },
+            true,
+        ));
+        let status_text_run = world.create_text_run(Arc::from("Saved to disk"));
+
+        // Horizontal divider lines (distinct PaintKey orders across all sibling nodes).
+        let top_div = world.create_node(spatial_from_rect(
+            PixelRect { x: 40, y: 150, w: DASHBOARD_WIDTH - 80, h: 2 },
+            true,
+        ));
+        world.set_panel(top_div, solid_panel(DIVIDER_COLOR, 0.0, 10, None));
+        let bot_div = world.create_node(spatial_from_rect(
+            PixelRect { x: 40, y: 618, w: DASHBOARD_WIDTH - 80, h: 2 },
+            true,
+        ));
+        world.set_panel(bot_div, solid_panel(DIVIDER_COLOR, 0.0, 11, None));
+
+        // Tabs.
+        let tab_nodes = [
+            create_button_node(&mut world, TAB_PLACEMENT_BTN, 20),
+            create_button_node(&mut world, TAB_APPEARANCE_BTN, 24),
+        ];
+
+        // Slider rows (max 6 slots reused cleanly across both tabs).
+        let slider_track_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false))
+        });
+        let slider_fill_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false))
+        });
+        let slider_thumb_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 24, h: 24 }, false))
+        });
+        let slider_label_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 100, h: 32 }, false))
+        });
+        let slider_value_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 100, h: 32 }, false))
+        });
+        let slider_label_runs = std::array::from_fn(|i| {
+            let run = world.create_text_run(Arc::from(""));
+            world.set_text(
+                slider_label_nodes[i],
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 23.0,
+                        color: TEXT_PRIMARY,
+                        alignment: TextAlign::Left,
+                    },
+                    paint_key: PaintKey { order: 120 + i as u64, layer: 0 },
+                },
+            );
+            run
+        });
+        let slider_value_runs = std::array::from_fn(|i| {
+            let run = world.create_text_run(Arc::from(""));
+            world.set_text(
+                slider_value_nodes[i],
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 22.0,
+                        color: TEXT_ACCENT,
+                        alignment: TextAlign::Right,
+                    },
+                    paint_key: PaintKey { order: 140 + i as u64, layer: 0 },
+                },
+            );
+            run
+        });
+
+        // Sub-buttons (4 preset buttons on Placement tab, 3 toggle buttons on Appearance tab).
+        let sub_btn_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 100, h: 44 }, false))
+        });
+        let sub_btn_text_nodes = std::array::from_fn(|_| {
+            world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 100, h: 32 }, false))
+        });
+        let sub_btn_runs = std::array::from_fn(|i| {
+            let run = world.create_text_run(Arc::from(""));
+            world.set_text(
+                sub_btn_text_nodes[i],
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 19.0,
+                        color: TEXT_PRIMARY,
+                        alignment: TextAlign::Center,
+                    },
+                    paint_key: PaintKey { order: 180 + i as u64, layer: 0 },
+                },
+            );
+            run
+        });
+
+        // Persistent footer buttons.
+        let footer_btn_nodes: [RenderNodeId; 5] = std::array::from_fn(|i| {
+            world.create_node(spatial_from_rect(FOOTER_BUTTONS[i].rect, true))
+        });
+        let footer_btn_runs: [TextRunHandle; 5] = std::array::from_fn(|i| {
+            let r = FOOTER_BUTTONS[i].rect;
+            let text_node = world.create_node(spatial_from_rect(
+                PixelRect {
+                    x: r.x + 8,
+                    y: r.y + 4,
+                    w: r.w - 16,
+                    h: r.h - 14,
+                },
+                true,
+            ));
+            let run = world.create_text_run(Arc::from(FOOTER_BUTTONS[i].label));
+            world.set_text(
+                text_node,
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 20.0,
+                        color: TEXT_PRIMARY,
+                        alignment: TextAlign::Center,
+                    },
+                    paint_key: PaintKey { order: 220 + i as u64, layer: 0 },
+                },
+            );
+            run
+        });
+
+        world.sync_paint_index();
+
+        Self {
+            world,
+            textures: TexturePixelMirror::new(),
+            prepared_text: PreparedText::default(),
+            view: ViewData {
+                origin: [0.0, 0.0],
+                size: [DASHBOARD_WIDTH as f32, DASHBOARD_HEIGHT as f32],
+            },
+            subtitle_run,
+            status_dot_node,
+            status_text_node,
+            status_text_run,
+            tab_nodes,
+            slider_track_nodes,
+            slider_fill_nodes,
+            slider_thumb_nodes,
+            slider_label_nodes,
+            slider_value_nodes,
+            slider_label_runs,
+            slider_value_runs,
+            sub_btn_nodes,
+            sub_btn_text_nodes,
+            sub_btn_runs,
+            footer_btn_nodes,
+            footer_btn_runs,
+            cpu_words: vec![0u32; pixel_count],
+            rgba_out: vec![0u8; pixel_count * 4],
+            damage: Vec::with_capacity(20),
+            scratch_val: String::with_capacity(64),
+            prev: DashboardSnapshot::default(),
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        state: &DashboardState,
+        active: &AppConfig,
+        saved: &AppConfig,
+        target_res: (u32, u32),
+    ) -> &[u8] {
+        let status = state.status(active, saved);
+        let unapplied = !configs_match(&state.staged, active);
+        let unsaved = !configs_match(&state.staged, saved) || !configs_match(active, saved);
+        let hovered = state.hovered();
+        let dragging = state.dragging();
+        let auto_ppd = state.staged.overlay.auto_match_hmd_ppd;
+        let dnd = state.staged.behavior.do_not_disturb;
+        let privacy = state.staged.behavior.privacy_mode;
+        let sliders: &[SliderSpec] = match state.tab {
+            DashboardTab::Placement => &PLACEMENT_SLIDERS,
+            DashboardTab::Appearance => &APPEARANCE_SLIDERS,
+        };
+        let mut slider_vals = [0.0f32; MAX_SLIDER_ROWS];
+        for (i, spec) in sliders.iter().enumerate() {
+            slider_vals[i] = read_slider_value(&state.staged, spec.id);
+        }
+
+        let full_frame = !self.prev.valid || self.prev.tab != state.tab;
+        self.damage.clear();
+
+        // 0. Update subtitle live resolution readout (zero alloc & zero damage if unchanged).
+        let subtitle_dirty =
+            full_frame || self.prev.target_res != target_res || self.prev.auto_ppd != auto_ppd;
+        if subtitle_dirty {
+            self.scratch_val.clear();
+            let mode_label = if auto_ppd { "Auto PPD" } else { "Manual" };
+            let _ = write!(
+                self.scratch_val,
+                "Headset-relative · Render res: {}×{} px ({mode_label})",
+                target_res.0, target_res.1
+            );
+            set_text_run_if_changed(&mut self.world, self.subtitle_run, &self.scratch_val);
+            if !full_frame {
+                self.damage.push(padded_damage(SUBTITLE_TEXT_RECT, 4));
+            }
+        }
+
+        // 1. Update persistence status badge.
+        if full_frame || self.prev.status != status {
+            self.world.set_panel(
+                self.status_dot_node,
+                solid_panel(status.dot_color(), 7.0, 8, None),
+            );
+            set_text_run_if_changed(&mut self.world, self.status_text_run, status.label());
+            self.world.set_text(
+                self.status_text_node,
+                TextInstance {
+                    run: self.status_text_run,
+                    style: TextStyle {
+                        font_size: 18.0,
+                        color: status.text_color(),
+                        alignment: TextAlign::Left,
+                    },
+                    paint_key: PaintKey { order: 9, layer: 0 },
+                },
+            );
+            if !full_frame {
+                self.damage.push(padded_damage(STATUS_BADGE_RECT, 4));
+            }
+        }
+
+        // 2. Update tabs.
+        let tab_specs = [
+            (TAB_PLACEMENT_BTN, state.tab == DashboardTab::Placement),
+            (TAB_APPEARANCE_BTN, state.tab == DashboardTab::Appearance),
+        ];
+        for (i, (spec, is_selected)) in tab_specs.iter().enumerate() {
+            let now_hov = hovered == Some(spec.id);
+            let prev_hov = self.prev.hovered == Some(spec.id);
+            if full_frame || now_hov != prev_hov {
+                let order = 20 + (i as u64) * 4;
+                let panel = if *is_selected {
+                    gradient_panel(
+                        if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                        if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                        10.0,
+                        order,
+                        Some(BORDER_ACTIVE),
+                    )
+                } else {
+                    solid_panel(
+                        if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                        10.0,
+                        order,
+                        Some(BORDER_SUBTLE),
+                    )
+                };
+                self.world.set_panel(self.tab_nodes[i], panel);
+                if !full_frame {
+                    self.damage.push(padded_damage(spec.rect, 4));
+                }
+            }
+        }
+
+        // 3. Update active tab slider rows (only rows whose value or hover/drag changed!).
+        for (row, &val) in slider_vals.iter().enumerate() {
+            if let Some(spec) = sliders.get(row) {
+                let active_row = hovered == Some(spec.id) || dragging == Some(spec.id);
+                let prev_active_row =
+                    self.prev.hovered == Some(spec.id) || self.prev.dragging == Some(spec.id);
+                let row_dirty = full_frame
+                    || active_row != prev_active_row
+                    || val.to_bits() != self.prev.slider_vals[row].to_bits();
+                if !row_dirty {
+                    continue;
+                }
+
+                let t = ((val - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0);
+                let row_u = row as u64;
+
+                if full_frame {
+                    self.world.update_node(
+                        self.slider_track_nodes[row],
+                        spatial_from_rect(spec.track_rect, true),
+                    );
+                    self.world.set_panel(
+                        self.slider_track_nodes[row],
+                        solid_panel(TRACK_BG, 6.0, 40 + row_u, Some(BORDER_SUBTLE)),
+                    );
+                    self.world.update_node(
+                        self.slider_label_nodes[row],
+                        spatial_from_rect(spec.label_rect, true),
+                    );
+                    set_text_run_if_changed(
+                        &mut self.world,
+                        self.slider_label_runs[row],
+                        spec.label,
+                    );
+                    self.world.update_node(
+                        self.slider_value_nodes[row],
+                        spatial_from_rect(spec.value_rect, true),
+                    );
+                }
+
+                let fill_w = ((spec.track_rect.w as f32) * t).round().max(12.0) as u32;
+                let fill_rect = PixelRect {
+                    x: spec.track_rect.x,
+                    y: spec.track_rect.y,
+                    w: fill_w.min(spec.track_rect.w),
+                    h: spec.track_rect.h,
+                };
+                self.world
+                    .update_node(self.slider_fill_nodes[row], spatial_from_rect(fill_rect, true));
+                self.world.set_panel(
+                    self.slider_fill_nodes[row],
+                    gradient_panel(
+                        if active_row { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                        if active_row { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                        6.0,
+                        60 + row_u,
+                        None,
+                    ),
+                );
+
+                let thumb_size: u32 = if active_row { 28 } else { 24 };
+                let thumb_cx = spec.track_rect.x + ((spec.track_rect.w as f32) * t).round() as u32;
+                let thumb_rect = PixelRect {
+                    x: thumb_cx.saturating_sub(thumb_size / 2),
+                    y: spec.track_rect.y + spec.track_rect.h / 2 - thumb_size / 2,
+                    w: thumb_size,
+                    h: thumb_size,
+                };
+                self.world
+                    .update_node(self.slider_thumb_nodes[row], spatial_from_rect(thumb_rect, true));
+                self.world.set_panel(
+                    self.slider_thumb_nodes[row],
+                    solid_panel(
+                        THUMB_COLOR,
+                        thumb_size as f32 * 0.5,
+                        80 + row_u,
+                        Some(if active_row { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                    ),
+                );
+
+                format_slider_value_into(spec.id, val, &mut self.scratch_val);
+                set_text_run_if_changed(
+                    &mut self.world,
+                    self.slider_value_runs[row],
+                    &self.scratch_val,
+                );
+
+                if !full_frame {
+                    // Single compact band covering track + thumb overhang + value readout (~4.8% of frame).
+                    let row_top = spec.hit_rect.y.saturating_sub(4);
+                    let row_right = (spec.value_rect.x + spec.value_rect.w + 8).min(DASHBOARD_WIDTH - CARD_PAD);
+                    let row_left = spec.track_rect.x.saturating_sub(18);
+                    self.damage.push(DamageRect::new(
+                        row_left as i32,
+                        row_top as i32,
+                        row_right.saturating_sub(row_left),
+                        spec.hit_rect.h + 8,
+                    ));
+                }
+            } else if full_frame {
+                self.world.update_node(
+                    self.slider_track_nodes[row],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                self.world.update_node(
+                    self.slider_fill_nodes[row],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                self.world.update_node(
+                    self.slider_thumb_nodes[row],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                self.world.update_node(
+                    self.slider_label_nodes[row],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                self.world.update_node(
+                    self.slider_value_nodes[row],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+            }
+        }
+
+        // 4. Update tab sub-buttons (anchor presets or toggles).
+        let sub_buttons: &[ButtonSpec] = match state.tab {
+            DashboardTab::Placement => &PLACEMENT_PRESETS,
+            DashboardTab::Appearance => &APPEARANCE_TOGGLES,
+        };
+        for i in 0..MAX_SUB_BUTTONS {
+            if let Some(spec) = sub_buttons.get(i) {
+                let now_hov = hovered == Some(spec.id);
+                let prev_hov = self.prev.hovered == Some(spec.id);
+                let highlighted = match spec.id {
+                    ControlId::ToggleAutoPpd => auto_ppd,
+                    ControlId::ToggleDnd => dnd,
+                    ControlId::TogglePrivacy => privacy != PrivacyMode::Off,
+                    _ => false,
+                };
+                let state_changed = match spec.id {
+                    ControlId::ToggleAutoPpd => auto_ppd != self.prev.auto_ppd,
+                    ControlId::ToggleDnd => dnd != self.prev.dnd,
+                    ControlId::TogglePrivacy => privacy != self.prev.privacy,
+                    _ => false,
+                };
+                if !full_frame && now_hov == prev_hov && !state_changed {
+                    continue;
+                }
+                self.world
+                    .update_node(self.sub_btn_nodes[i], spatial_from_rect(spec.rect, true));
+                self.world.set_panel(
+                    self.sub_btn_nodes[i],
+                    if highlighted {
+                        gradient_panel(
+                            if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                            if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                            10.0,
+                            160 + i as u64,
+                            Some(BORDER_ACTIVE),
+                        )
+                    } else {
+                        solid_panel(
+                            if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                            10.0,
+                            160 + i as u64,
+                            Some(if now_hov { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                        )
+                    },
+                );
+
+                let text_rect = PixelRect {
+                    x: spec.rect.x + 8,
+                    y: spec.rect.y + 4,
+                    w: spec.rect.w - 16,
+                    h: spec.rect.h - 14,
+                };
+                self.world
+                    .update_node(self.sub_btn_text_nodes[i], spatial_from_rect(text_rect, true));
+                let label = dynamic_button_label(spec, state);
+                set_text_run_if_changed(&mut self.world, self.sub_btn_runs[i], label);
+                if !full_frame {
+                    self.damage.push(padded_damage(spec.rect, 4));
+                }
+            } else if full_frame {
+                self.world.update_node(
+                    self.sub_btn_nodes[i],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                self.world.update_node(
+                    self.sub_btn_text_nodes[i],
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+            }
+        }
+
+        // 5. Update persistent footer buttons.
+        for (i, spec) in FOOTER_BUTTONS.iter().enumerate() {
+            let now_hov = hovered == Some(spec.id);
+            let prev_hov = self.prev.hovered == Some(spec.id);
+            let btn_state_changed = match spec.id {
+                ControlId::FooterPreview => state.preview_enabled != self.prev.preview_enabled,
+                ControlId::FooterApply => unapplied != self.prev.unapplied,
+                ControlId::FooterSave => {
+                    unsaved != self.prev.unsaved || state.last_save_error != self.prev.save_error
+                }
+                _ => false,
+            };
+            if !full_frame && now_hov == prev_hov && !btn_state_changed {
+                continue;
+            }
+            let order = 200 + i as u64;
+            let panel = match spec.id {
+                ControlId::FooterPreview if state.preview_enabled => gradient_panel(
+                    if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                    if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                    10.0,
+                    order,
+                    Some(BORDER_ACTIVE),
+                ),
+                ControlId::FooterApply if unapplied => gradient_panel(
+                    if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                    if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                    10.0,
+                    order,
+                    Some(BORDER_ACTIVE),
+                ),
+                ControlId::FooterSave if unsaved || state.last_save_error => gradient_panel(
+                    if now_hov { SAVE_HOVER_TOP } else { SAVE_TOP },
+                    if now_hov { SAVE_HOVER_BOTTOM } else { SAVE_BOTTOM },
+                    10.0,
+                    order,
+                    Some([0.28, 0.90, 0.56, 0.90]),
+                ),
+                _ => solid_panel(
+                    if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                    10.0,
+                    order,
+                    Some(if now_hov { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                ),
+            };
+            self.world.set_panel(self.footer_btn_nodes[i], panel);
+
+            if full_frame || btn_state_changed {
+                let label = if spec.id == ControlId::FooterPreview {
+                    if state.preview_enabled {
+                        "Preview: ON"
+                    } else {
+                        "Preview: OFF"
+                    }
+                } else {
+                    spec.label
+                };
+                set_text_run_if_changed(&mut self.world, self.footer_btn_runs[i], label);
+            }
+            if !full_frame {
+                self.damage.push(padded_damage(spec.rect, 4));
+            }
+        }
+
+        // Fast no-op exit if nothing visually changed since last render.
+        if !full_frame && self.damage.is_empty() {
+            return &self.rgba_out;
+        }
+
+        if full_frame {
+            self.world.sync_paint_index();
+        }
+
+        let mut target = nexa_render_cpu::FrameTarget {
+            buffer: &mut self.cpu_words,
+            width: DASHBOARD_WIDTH,
+            height: DASHBOARD_HEIGHT,
+        };
+        let damage_slice: &[DamageRect] = if full_frame { &[] } else { &self.damage };
+        render_frame_with_background(
+            &self.world,
+            &self.textures,
+            &mut target,
+            &self.view,
+            damage_slice,
+            RenderOutputId::PRIMARY,
+            &mut self.prepared_text,
+            None,
+        );
+
+        if full_frame {
+            swizzle_dashboard_rounded_rgba8(&self.cpu_words, &mut self.rgba_out);
+        } else {
+            swizzle_dashboard_damage_rects(&self.cpu_words, &mut self.rgba_out, &self.damage);
+        }
+
+        self.prev = DashboardSnapshot {
+            valid: true,
+            tab: state.tab,
+            hovered,
+            dragging,
+            status,
+            target_res,
+            auto_ppd,
+            dnd,
+            privacy,
+            preview_enabled: state.preview_enabled,
+            unapplied,
+            unsaved,
+            save_error: state.last_save_error,
+            slider_vals,
+        };
+        &self.rgba_out
+    }
+
+    pub fn save_preview_png(&self, path: &Path) -> Result<(), String> {
+        image::save_buffer(
+            path,
+            &self.rgba_out,
+            DASHBOARD_WIDTH,
+            DASHBOARD_HEIGHT,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn dynamic_button_label<'a>(spec: &'a ButtonSpec, state: &DashboardState) -> &'a str {
+    match spec.id {
+        ControlId::ToggleAutoPpd => {
+            if state.staged.overlay.auto_match_hmd_ppd {
+                "Auto HMD PPD: ON"
+            } else {
+                "Auto HMD PPD: OFF"
+            }
+        }
+        ControlId::ToggleDnd => {
+            if state.staged.behavior.do_not_disturb {
+                "Do Not Disturb: ON"
+            } else {
+                "Do Not Disturb: OFF"
+            }
+        }
+        ControlId::TogglePrivacy => match state.staged.behavior.privacy_mode {
+            PrivacyMode::Off => "Privacy: Off",
+            PrivacyMode::HideBody => "Privacy: Hide Body",
+            PrivacyMode::HideTitleAndBody => "Privacy: Hide All",
+        },
+        _ => spec.label,
+    }
+}
+
+fn create_button_node(world: &mut RenderWorld, spec: ButtonSpec, order: u64) -> RenderNodeId {
+    let btn_node = world.create_node(spatial_from_rect(spec.rect, true));
+    let text_node = world.create_node(spatial_from_rect(
+        PixelRect {
+            x: spec.rect.x + 8,
+            y: spec.rect.y + 3,
+            w: spec.rect.w - 16,
+            h: spec.rect.h - 12,
+        },
+        true,
+    ));
+    let run = world.create_text_run(Arc::from(spec.label));
+    world.set_text(
+        text_node,
+        TextInstance {
+            run,
+            style: TextStyle {
+                font_size: 20.0,
+                color: TEXT_PRIMARY,
+                alignment: TextAlign::Center,
+            },
+            paint_key: PaintKey {
+                order: order + 1,
+                layer: 0,
+            },
+        },
+    );
+    btn_node
+}
+
+fn solid_panel(color: [f32; 4], radius: f32, order: u64, border: Option<[f32; 4]>) -> PanelInstance {
+    gradient_panel(color, color, radius, order, border)
+}
+
+fn gradient_panel(
+    top_color: [f32; 4],
+    bottom_color: [f32; 4],
+    radius: f32,
+    order: u64,
+    border: Option<[f32; 4]>,
+) -> PanelInstance {
+    PanelInstance {
+        style: PanelStyle {
+            radius,
+            top_color,
+            bottom_color,
+            state: VisualState::Unfocused,
+            border_top_sides: border,
+            border_bottom: border,
+        },
+        paint_key: PaintKey { order, layer: 0 },
+    }
+}
+
+fn spatial_from_rect(rect: PixelRect, visible: bool) -> SpatialRecord {
+    SpatialRecord {
+        x: rect.x as f32,
+        y: rect.y as f32,
+        w: rect.w,
+        h: rect.h,
+        bounds: Bounds {
+            min_x: rect.x as f32,
+            min_y: rect.y as f32,
+            max_x: (rect.x + rect.w) as f32,
+            max_y: (rect.y + rect.h) as f32,
+        },
+        visible,
+        spawn_order: 0,
+        output: OutputSelector::All,
+    }
+}
+
+fn set_text_run_if_changed(world: &mut RenderWorld, run: TextRunHandle, next: &str) {
+    if world.text_run_content_ref(run).map(|s| s.as_ref()) != Some(next) {
+        world.set_text_run(run, Arc::from(next));
+    }
+}
+
+#[inline]
+fn padded_damage(r: PixelRect, pad: u32) -> DamageRect {
+    let x = r.x.saturating_sub(pad);
+    let y = r.y.saturating_sub(pad);
+    let right = r.x.saturating_add(r.w).saturating_add(pad).min(DASHBOARD_WIDTH - CARD_PAD);
+    let bottom = r.y.saturating_add(r.h).saturating_add(pad).min(DASHBOARD_HEIGHT - CARD_PAD);
+    DamageRect::new(x as i32, y as i32, right.saturating_sub(x), bottom.saturating_sub(y))
+}
+
+/// Partial interior-only swizzle for [`DamageRect`] regions (~20x-100x less memory traffic during
+/// slider drags, status updates, and footer hovers). Uses exact 2 px rim + 4 corner SDF-box
+/// exclusion so header/footer interior rects stay on the fast path; falls back safely to full
+/// rounded-card swizzle if any rect ever touches the outer rim or rounded corners.
+fn swizzle_dashboard_damage_rects(words: &[u32], out: &mut [u8], rects: &[DamageRect]) {
+    let w = DASHBOARD_WIDTH as usize;
+    let card_l = CARD_PAD as i32;
+    let card_t = CARD_PAD as i32;
+    let card_r = (DASHBOARD_WIDTH - CARD_PAD) as i32;
+    let card_b = (DASHBOARD_HEIGHT - CARD_PAD) as i32;
+    let rim_l = card_l + 2;
+    let rim_t = card_t + 2;
+    let rim_r = card_r - 2;
+    let rim_b = card_b - 2;
+    let r_ceil = (CARD_CORNER_RADIUS.ceil() as i32 + 2).min((card_b - card_t) / 2);
+    let corner_l = card_l + r_ceil;
+    let corner_r = card_r - r_ceil;
+    let corner_t = card_t + r_ceil;
+    let corner_b = card_b - r_ceil;
+
+    for dr in rects {
+        if dr.w == 0 || dr.h == 0 {
+            continue;
+        }
+        let x0 = dr.x;
+        let y0 = dr.y;
+        let x1 = dr.x.saturating_add_unsigned(dr.w);
+        let y1 = dr.y.saturating_add_unsigned(dr.h);
+        let touches_rim = x0 < rim_l || y0 < rim_t || x1 > rim_r || y1 > rim_b;
+        let touches_corner = (x0 < corner_l || x1 > corner_r) && (y0 < corner_t || y1 > corner_b);
+        if touches_rim || touches_corner {
+            swizzle_dashboard_rounded_rgba8(words, out);
+            return;
+        }
+    }
+
+    for dr in rects {
+        if dr.w == 0 || dr.h == 0 {
+            continue;
+        }
+        let x0 = dr.x as usize;
+        let x1 = x0 + dr.w as usize;
+        let y0 = dr.y as usize;
+        let y1 = y0 + dr.h as usize;
+        for y in y0..y1 {
+            let row_word_off = y * w;
+            let row_out_off = row_word_off * 4;
+            swizzle_dashboard_interior_span(
+                &words[row_word_off + x0..row_word_off + x1],
+                &mut out[row_out_off + x0 * 4..row_out_off + x1 * 4],
+            );
+        }
+    }
+}
+
+/// Fast corner-only rounded-card RGBA8 swizzle (mirrors `render.rs`: ~8.4x fewer `hypot()` calls
+/// and `as_chunks_mut::<4>()` autovectorizable interior spans).
+fn swizzle_dashboard_rounded_rgba8(words: &[u32], out: &mut [u8]) {
+    let w = DASHBOARD_WIDTH as usize;
+    let h = DASHBOARD_HEIGHT as usize;
+    let card_l = CARD_PAD as usize;
+    let card_t = CARD_PAD as usize;
+    let card_r = w - CARD_PAD as usize;
+    let card_b = h - CARD_PAD as usize;
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let half_w = (card_r - card_l) as f32 * 0.5;
+    let half_h = (card_b - card_t) as f32 * 0.5;
+    let r = CARD_CORNER_RADIUS;
+    let r_ceil = (r.ceil() as usize + 2).min((card_b - card_t) / 2);
+
+    out[..card_t * w * 4].fill(0);
+    for y in card_t..card_b {
+        let row_word_off = y * w;
+        let row_out_off = row_word_off * 4;
+        out[row_out_off..row_out_off + card_l * 4].fill(0);
+        out[row_out_off + card_r * 4..row_out_off + w * 4].fill(0);
+
+        let v_t = (y - card_t) as f32 / (card_b - card_t) as f32;
+        let border_r =
+            CARD_RIM_TOP[0] as f32 + (CARD_RIM_BOTTOM[0] as f32 - CARD_RIM_TOP[0] as f32) * v_t;
+        let border_g =
+            CARD_RIM_TOP[1] as f32 + (CARD_RIM_BOTTOM[1] as f32 - CARD_RIM_TOP[1] as f32) * v_t;
+        let border_b =
+            CARD_RIM_TOP[2] as f32 + (CARD_RIM_BOTTOM[2] as f32 - CARD_RIM_TOP[2] as f32) * v_t;
+
+        let is_interior_row = y >= card_t + r_ceil && y < card_b - r_ceil;
+        if is_interior_row {
+            swizzle_dashboard_border_px(words[row_word_off + card_l], border_r, border_g, border_b, &mut out[row_out_off + card_l * 4..row_out_off + (card_l + 1) * 4]);
+            swizzle_dashboard_interior_span(
+                &words[row_word_off + card_l + 1..row_word_off + card_r - 1],
+                &mut out[row_out_off + (card_l + 1) * 4..row_out_off + (card_r - 1) * 4],
+            );
+            swizzle_dashboard_border_px(words[row_word_off + card_r - 1], border_r, border_g, border_b, &mut out[row_out_off + (card_r - 1) * 4..row_out_off + card_r * 4]);
+            continue;
+        }
+
+        let py = y as f32 + 0.5;
+        let qy = (py - cy).abs() - (half_h - r);
+        let in_vertical_border = y < card_t + 2 || y + 2 >= card_b;
+        let mid_start = card_l + r_ceil;
+        let mid_end = card_r - r_ceil;
+
+        if !in_vertical_border && mid_start < mid_end {
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..mid_start, cx, half_w, r, qy, border_r, border_g, border_b);
+            swizzle_dashboard_interior_span(
+                &words[row_word_off + mid_start..row_word_off + mid_end],
+                &mut out[row_out_off + mid_start * 4..row_out_off + mid_end * 4],
+            );
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, mid_end..card_r, cx, half_w, r, qy, border_r, border_g, border_b);
+        } else {
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..card_r, cx, half_w, r, qy, border_r, border_g, border_b);
+        }
+    }
+    out[card_b * w * 4..].fill(0);
+}
+
+#[inline]
+fn swizzle_dashboard_interior_span(src: &[u32], dst: &mut [u8]) {
+    for (&word, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+        px[0] = ((word >> 16) & 0xFF) as u8;
+        px[1] = ((word >> 8) & 0xFF) as u8;
+        px[2] = (word & 0xFF) as u8;
+        px[3] = 248;
+    }
+}
+
+#[inline(always)]
+fn swizzle_dashboard_border_px(word: u32, br: f32, bg: f32, bb: f32, px: &mut [u8]) {
+    px[0] = (((word >> 16) & 0xFF) as f32 * 0.45 + br * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
+    px[1] = (((word >> 8) & 0xFF) as f32 * 0.45 + bg * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
+    px[2] = ((word & 0xFF) as f32 * 0.45 + bb * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
+    px[3] = 248;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swizzle_dashboard_sdf_span(
+    words: &[u32],
+    out: &mut [u8],
+    row_word_off: usize,
+    row_out_off: usize,
+    xs: std::ops::Range<usize>,
+    cx: f32,
+    half_w: f32,
+    r: f32,
+    qy: f32,
+    border_r: f32,
+    border_g: f32,
+    border_b: f32,
+) {
+    for x in xs {
+        let px = x as f32 + 0.5;
+        let qx = (px - cx).abs() - (half_w - r);
+        let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+        let off = row_out_off + x * 4;
+        if outside >= 0.5 {
+            out[off..off + 4].fill(0);
+            continue;
+        }
+        let cov = (0.5 - outside).clamp(0.0, 1.0);
+        let word = words[row_word_off + x];
+        let mut r8 = ((word >> 16) & 0xFF) as f32;
+        let mut g8 = ((word >> 8) & 0xFF) as f32;
+        let mut b8 = (word & 0xFF) as f32;
+        if outside > -1.35 {
+            let rim = ((outside + 1.35) / 1.35).clamp(0.0, 1.0) * 0.55;
+            r8 = r8 * (1.0 - rim) + border_r * rim;
+            g8 = g8 * (1.0 - rim) + border_g * rim;
+            b8 = b8 * (1.0 - rim) + border_b * rim;
+        }
+        out[off] = (r8 + 0.5).clamp(0.0, 255.0) as u8;
+        out[off + 1] = (g8 + 0.5).clamp(0.0, 255.0) as u8;
+        out[off + 2] = (b8 + 0.5).clamp(0.0, 255.0) as u8;
+        out[off + 3] = (cov * 248.0 + 0.5) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_accurately_reflects_unapplied_applied_saved_and_error() {
+        let saved = AppConfig::default().validated();
+        let mut active = saved.clone();
+        let mut state = DashboardState::new(&saved);
+
+        assert_eq!(state.status(&active, &saved), PersistenceStatus::Saved);
+
+        state.staged.overlay.position_meters[2] = -1.80;
+        assert_eq!(
+            state.status(&active, &saved),
+            PersistenceStatus::UnappliedAndUnsaved
+        );
+
+        active = state.staged.clone();
+        assert_eq!(
+            state.status(&active, &saved),
+            PersistenceStatus::AppliedNotSaved
+        );
+
+        state.last_save_error = true;
+        assert_eq!(state.status(&active, &saved), PersistenceStatus::SaveFailed);
+
+        // Changing fade_in_ms / fade_out_ms must also be detected by configs_match.
+        state.last_save_error = false;
+        let mut fade_diff = saved.clone();
+        fade_diff.overlay.fade_in_ms = 0;
+        assert!(!configs_match(&saved, &fade_diff));
+        fade_diff.overlay.fade_in_ms = saved.overlay.fade_in_ms;
+        fade_diff.overlay.fade_out_ms = 0;
+        assert!(!configs_match(&saved, &fade_diff));
+    }
+
+    #[test]
+    fn slider_drag_updates_staged_only_and_idle_pointer_triggers_zero_renders() {
+        let cfg = AppConfig::default().validated();
+        let mut state = DashboardState::new(&cfg);
+        state.on_enter_tab();
+        let _ = state.take_needs_render();
+
+        let dist_spec = PLACEMENT_SLIDERS
+            .iter()
+            .find(|s| s.id == ControlId::SliderDistance)
+            .unwrap();
+        let mid_x = dist_spec.track_rect.x as f32 + dist_spec.track_rect.w as f32 * 0.5;
+        let mid_y = dist_spec.track_rect.y as f32 + dist_spec.track_rect.h as f32 * 0.5;
+
+        let a_down = state.handle_event(DashboardEvent::PointerDown { x: mid_x, y: mid_y });
+        assert!(a_down.preview_xform_changed);
+        assert!(a_down.should_render_dashboard);
+        assert!(((-state.staged.overlay.position_meters[2]) - 1.75).abs() < 0.01);
+
+        // Staying at the exact same slider value emits zero redundant renders.
+        let _ = state.take_needs_render();
+        let a_same = state.handle_event(DashboardEvent::PointerMove { x: mid_x, y: mid_y });
+        assert!(!a_same.should_render_dashboard);
+        assert!(!a_same.preview_xform_changed);
+
+        // Releasing emits deferred HMD resize once (when auto_match_hmd_ppd is enabled).
+        let a_up = state.handle_event(DashboardEvent::PointerUp { x: mid_x, y: mid_y });
+        assert!(a_up.hmd_resize_pending);
+
+        // NaN / Inf pointer move while dragging must be ignored safely without poisoning staged state.
+        let before_z = state.staged.overlay.position_meters[2];
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: mid_x, y: mid_y });
+        let a_nan = state.handle_event(DashboardEvent::PointerMove { x: f32::NAN, y: mid_y });
+        assert!(!a_nan.preview_xform_changed);
+        assert_eq!(state.staged.overlay.position_meters[2], before_z);
+
+        // Clicking an already-hovered, already-selected tab emits zero renders.
+        let _ = state.handle_event(DashboardEvent::PointerUp { x: mid_x, y: mid_y });
+        let tab_x = TAB_PLACEMENT_BTN.rect.x as f32 + 10.0;
+        let tab_y = TAB_PLACEMENT_BTN.rect.y as f32 + 10.0;
+        let _ = state.handle_event(DashboardEvent::PointerMove { x: tab_x, y: tab_y });
+        let _ = state.take_needs_render();
+        let a_tab = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
+        assert!(!a_tab.should_render_dashboard);
+
+        // Snapping back to exact default 1.15 m and 0.56 m matches AppConfig::default() cleanly.
+        assert_eq!(snap_value(1.15, 0.50, 3.00, 0.05), 1.15);
+        assert_eq!(snap_value(0.56, 0.25, 1.20, 0.01), 0.56);
+
+        // PointerLeave with auto_match_hmd_ppd == false must NOT emit hmd_resize_pending.
+        state.staged.overlay.auto_match_hmd_ppd = false;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: mid_x, y: mid_y });
+        let a_leave = state.handle_event(DashboardEvent::PointerLeave);
+        assert!(!a_leave.hmd_resize_pending);
+    }
+
+    #[test]
+    fn tabs_toggles_and_footer_buttons_stay_within_bounds_and_render_cleanly() {
+        let cfg = AppConfig::default().validated();
+        for btn in [TAB_PLACEMENT_BTN, TAB_APPEARANCE_BTN]
+            .into_iter()
+            .chain(PLACEMENT_PRESETS)
+            .chain(APPEARANCE_TOGGLES)
+            .chain(FOOTER_BUTTONS)
+        {
+            assert!(btn.rect.x + btn.rect.w <= DASHBOARD_WIDTH - CARD_PAD);
+            assert!(btn.rect.y + btn.rect.h <= DASHBOARD_HEIGHT - CARD_PAD);
+        }
+
+        let mut state = DashboardState::new(&cfg);
+        state.on_enter_tab();
+        let mut renderer = DashboardRenderer::new();
+        let bytes = renderer.render(&state, &cfg, &cfg, (cfg.overlay.width_px, cfg.overlay.height_px));
+        assert_eq!(bytes.len(), (DASHBOARD_WIDTH as usize) * (DASHBOARD_HEIGHT as usize) * 4);
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
+        let center = ((DASHBOARD_HEIGHT as usize / 2) * DASHBOARD_WIDTH as usize
+            + DASHBOARD_WIDTH as usize / 2)
+            * 4;
+        assert!(bytes[center + 3] >= 240);
+    }
+
+    #[test]
+    fn dirty_rect_render_matches_full_frame_render_bit_for_bit() {
+        let saved = AppConfig::default().validated();
+        let mut active = saved.clone();
+        let mut state = DashboardState::new(&saved);
+        state.on_enter_tab();
+
+        let mut inc = DashboardRenderer::new();
+        let res = (saved.overlay.width_px, saved.overlay.height_px);
+        let _ = inc.render(&state, &active, &saved, res);
+
+        let assert_parity = |inc: &mut DashboardRenderer,
+                             state: &DashboardState,
+                             active: &AppConfig,
+                             saved: &AppConfig,
+                             res: (u32, u32),
+                             label: &str| {
+            let inc_bytes = inc.render(state, active, saved, res).to_vec();
+            let mut fresh = DashboardRenderer::new();
+            let fresh_bytes = fresh.render(state, active, saved, res);
+            assert_eq!(inc_bytes.as_slice(), fresh_bytes, "dirty-rect mismatch: {label}");
+        };
+
+        // 1. Saved -> UnappliedAndUnsaved (status badge + slider[2] + Apply + Save via partial path).
+        let dist_y = PLACEMENT_SLIDERS[2].track_rect.y as f32 + 6.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: 640.0, y: dist_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "status transition drag");
+
+        // 2. Pure single-slider drag across mid, t=0.0, t=1.0.
+        let _ = state.handle_event(DashboardEvent::PointerMove { x: 480.0, y: dist_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "slider drag mid");
+        let _ = state.handle_event(DashboardEvent::PointerMove {
+            x: PLACEMENT_SLIDERS[2].track_rect.x as f32,
+            y: dist_y,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "slider drag t=0");
+        let _ = state.handle_event(DashboardEvent::PointerMove {
+            x: (PLACEMENT_SLIDERS[2].track_rect.x + PLACEMENT_SLIDERS[2].track_rect.w) as f32,
+            y: dist_y,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "slider drag t=1");
+        let _ = state.handle_event(DashboardEvent::PointerUp { x: 828.0, y: dist_y });
+
+        // 3. Slider row 0 & row 5 + hover transition between sliders.
+        let row0_y = PLACEMENT_SLIDERS[0].track_rect.y as f32 + 6.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: 700.0, y: row0_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "slider row 0");
+        let row5_y = PLACEMENT_SLIDERS[5].track_rect.y as f32 + 6.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: 600.0, y: row5_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "slider row 5");
+        let _ = state.handle_event(DashboardEvent::PointerUp { x: 600.0, y: row5_y });
+
+        // 4. Footer hover & AppliedNotSaved / SaveFailed status transitions.
+        let apply_x = FOOTER_BUTTONS[3].rect.x as f32 + 20.0;
+        let apply_y = FOOTER_BUTTONS[3].rect.y as f32 + 20.0;
+        let _ = state.handle_event(DashboardEvent::PointerMove { x: apply_x, y: apply_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "footer Apply hover");
+        active = state.staged.clone();
+        assert_parity(&mut inc, &state, &active, &saved, res, "AppliedNotSaved");
+        state.last_save_error = true;
+        assert_parity(&mut inc, &state, &active, &saved, res, "SaveFailed");
+        state.last_save_error = false;
+
+        // 5. Subtitle live resolution change (widest 2048x1024 <-> narrow 256x96).
+        assert_parity(&mut inc, &state, &active, &saved, (2048, 1024), "subtitle 2048x1024");
+        assert_parity(&mut inc, &state, &active, &saved, (256, 96), "subtitle 256x96");
+
+        // 6. Switch to Appearance tab and toggle Auto PPD, DND, Privacy.
+        let tab_x = TAB_APPEARANCE_BTN.rect.x as f32 + 20.0;
+        let tab_y = TAB_APPEARANCE_BTN.rect.y as f32 + 20.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "switch to Appearance");
+        for btn in APPEARANCE_TOGGLES {
+            let bx = btn.rect.x as f32 + 20.0;
+            let by = btn.rect.y as f32 + 20.0;
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: bx, y: by });
+            assert_parity(&mut inc, &state, &active, &saved, res, btn.label);
+        }
+    }
+
+    #[test]
+    fn swizzle_damage_rects_handles_interior_corners_and_overflow() {
+        let len = (DASHBOARD_WIDTH as usize) * (DASHBOARD_HEIGHT as usize);
+        let words = vec![0x0011_2233u32; len];
+        let mut out = vec![0xAAu8; len * 4];
+
+        // Empty rects are no-ops.
+        swizzle_dashboard_damage_rects(
+            &words,
+            &mut out,
+            &[DamageRect::new(100, 100, 0, 10), DamageRect::new(100, 100, 10, 0)],
+        );
+        assert!(out.iter().all(|&b| b == 0xAA));
+
+        // Status badge & footer button padded rects stay on the partial interior fast path.
+        let badge = padded_damage(STATUS_BADGE_RECT, 4);
+        let footer = padded_damage(FOOTER_BUTTONS[3].rect, 4);
+        swizzle_dashboard_damage_rects(&words, &mut out, &[badge, footer]);
+        fn px_at(buf: &[u8], x: usize, y: usize) -> &[u8] {
+            let off = (y * DASHBOARD_WIDTH as usize + x) * 4;
+            &buf[off..off + 4]
+        }
+        assert_eq!(px_at(&out, 600, 40), &[0x11, 0x22, 0x33, 248]);
+        assert_eq!(px_at(&out, 740, 660), &[0x11, 0x22, 0x33, 248]);
+        // Untouched corner & center remain sentinel 0xAA.
+        assert_eq!(px_at(&out, 0, 0), &[0xAA, 0xAA, 0xAA, 0xAA]);
+        assert_eq!(px_at(&out, 500, 360), &[0xAA, 0xAA, 0xAA, 0xAA]);
+
+        // Corner-touching rect falls back cleanly to full rounded-card swizzle.
+        out.fill(0xAA);
+        swizzle_dashboard_damage_rects(&words, &mut out, &[DamageRect::new(10, 10, 20, 20)]);
+        assert_eq!(px_at(&out, 0, 0), &[0, 0, 0, 0]);
+        assert_eq!(px_at(&out, 500, 360), &[0x11, 0x22, 0x33, 248]);
+
+        // Huge u32 widths/heights must NOT wrap negative and panic; they fall back cleanly.
+        for bad in [
+            DamageRect::new(100, 100, 0xFFFF_FFF0, 10),
+            DamageRect::new(100, 100, 0x8000_0000, 10),
+            DamageRect::new(100, 100, 10, 0xFFFF_FFF0),
+            DamageRect::new(100, 100, 10, 0x8000_0000),
+        ] {
+            out.fill(0xAA);
+            swizzle_dashboard_damage_rects(&words, &mut out, &[bad]);
+            assert_eq!(px_at(&out, 0, 0), &[0, 0, 0, 0]);
+            assert_eq!(px_at(&out, 500, 360), &[0x11, 0x22, 0x33, 248]);
+        }
+    }
+}

@@ -20,7 +20,22 @@ pub enum FadeAction {
     HideComplete,
 }
 
+/// Adaptive polling cadence for the SteamVR Dashboard settings tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardMode {
+    /// Dashboard is closed: zero extra wakeups beyond the normal 2 s runtime health check.
+    #[default]
+    Closed,
+    /// Dashboard is open on another tab: check at 500 ms so clicking our tab feels prompt
+    /// while keeping dashboard renderer RAM at 0 B.
+    OpenInactive,
+    /// Our settings tab is focused: drain pointer events at ~60 Hz (0 renders if pointer is idle).
+    TabActive,
+}
+
 const FADE_STEP_INTERVAL: Duration = Duration::from_millis(16);
+const DASHBOARD_INACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DASHBOARD_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Event-driven wakeup and fade scheduler.
@@ -35,9 +50,11 @@ pub struct ReactiveScheduler {
     health_check_interval: Duration,
     reconnect_backoff: Duration,
     phase: FadePhase,
+    dashboard_mode: DashboardMode,
     last_alpha_sent: Option<f32>,
     next_health_check: Instant,
     next_fade_step: Option<Instant>,
+    next_dashboard_poll: Option<Instant>,
 }
 
 impl ReactiveScheduler {
@@ -50,10 +67,29 @@ impl ReactiveScheduler {
             health_check_interval: interval,
             reconnect_backoff: interval,
             phase: FadePhase::Hidden,
+            dashboard_mode: DashboardMode::Closed,
             last_alpha_sent: None,
             next_health_check: now + interval,
             next_fade_step: None,
+            next_dashboard_poll: None,
         }
+    }
+
+    pub fn set_dashboard_mode(&mut self, mode: DashboardMode, now: Instant) {
+        self.dashboard_mode = mode;
+        self.next_dashboard_poll = match mode {
+            DashboardMode::Closed => None,
+            DashboardMode::OpenInactive => Some(now + DASHBOARD_INACTIVE_POLL_INTERVAL),
+            DashboardMode::TabActive => Some(now + DASHBOARD_ACTIVE_POLL_INTERVAL),
+        };
+    }
+
+    pub fn dashboard_mode(&self) -> DashboardMode {
+        self.dashboard_mode
+    }
+
+    pub fn dashboard_poll_due(&self, now: Instant) -> bool {
+        self.next_dashboard_poll.is_some_and(|dl| now >= dl)
     }
 
     pub fn update_config(&mut self, overlay: &OverlayConfig, behavior: &BehaviorConfig) {
@@ -193,6 +229,10 @@ impl ReactiveScheduler {
             earliest = earliest.min(fade_step);
         }
 
+        if let Some(dash_poll) = self.next_dashboard_poll {
+            earliest = earliest.min(dash_poll);
+        }
+
         if let Some(expires_at) = active_expires_at {
             earliest = earliest.min(expires_at);
             if self.phase == FadePhase::Visible
@@ -270,5 +310,39 @@ mod tests {
         let done = sched.step_fade(expires, Some(expires));
         assert_eq!(done, FadeAction::HideComplete);
         assert_eq!(sched.phase(), FadePhase::Hidden);
+    }
+
+    #[test]
+    fn dashboard_modes_schedule_exact_adaptive_cadences() {
+        let now = Instant::now();
+        let ov = OverlayConfig::default();
+        let beh = BehaviorConfig::default();
+        let mut sched = ReactiveScheduler::new(&ov, &beh, now);
+
+        // Closed: zero extra wakeups beyond 2 s health check.
+        assert_eq!(sched.dashboard_mode(), DashboardMode::Closed);
+        assert_eq!(
+            sched.next_deadline(None),
+            now + Duration::from_millis(beh.steamvr_health_check_ms)
+        );
+        assert!(!sched.dashboard_poll_due(now + Duration::from_secs(1)));
+
+        // OpenInactive: 500 ms poll cadence.
+        sched.set_dashboard_mode(DashboardMode::OpenInactive, now);
+        assert_eq!(sched.next_deadline(None), now + Duration::from_millis(500));
+        assert!(!sched.dashboard_poll_due(now + Duration::from_millis(499)));
+        assert!(sched.dashboard_poll_due(now + Duration::from_millis(500)));
+
+        // TabActive: 16 ms event drain cadence.
+        sched.set_dashboard_mode(DashboardMode::TabActive, now);
+        assert_eq!(sched.next_deadline(None), now + Duration::from_millis(16));
+        assert!(sched.dashboard_poll_due(now + Duration::from_millis(16)));
+
+        // Returning to Closed drops dashboard poll timer immediately.
+        sched.set_dashboard_mode(DashboardMode::Closed, now);
+        assert_eq!(
+            sched.next_deadline(None),
+            now + Duration::from_millis(beh.steamvr_health_check_ms)
+        );
     }
 }
