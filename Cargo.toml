@@ -20,10 +20,10 @@ default = ["steamvr"]
 steamvr = ["dep:openvr_sys"]
 
 [dependencies]
-# NexaEngine Embedded rendering stack (renderer-core + CPU raster; pulls nexa-font).
+# NexaEngine Embedded rendering stack (vendored temporarily until public release).
 # Zero gameplay ECS, Scene System, physics, audio, video, or wgpu device dependency.
-nexa-render-core = { path = "../NexaEngine/crates/nexa-render-core" }
-nexa-render-cpu = { path = "../NexaEngine/crates/nexa-render-cpu" }
+nexa-render-core = { path = "vendor/nexa-engine/crates/nexa-render-core" }
+nexa-render-cpu = { path = "vendor/nexa-engine/crates/nexa-render-cpu" }
 
 # Configuration serialization (RON).
 serde = { version = "1.0", features = ["derive"] }

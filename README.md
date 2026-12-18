@@ -27,7 +27,7 @@ Notifications appear smoothly in your field of view, stay readable without distr
 - **OS:** Windows 10/11 (x64) with **Developer Mode** enabled (`Settings -> System -> For developers -> Developer Mode`) for automatic sparse Package Identity registration.
 - **VR Runtime:** SteamVR (OpenVR).
 - **Toolchain:** Rust `1.98.1` (edition `2024`), MSVC C++ build tools, and CMake (for `openvr_sys`).
-- **Engine dependency (development):** A sibling checkout of `NexaEngine` at `../NexaEngine` (`Cargo.toml` references `../NexaEngine/crates/nexa-render-core` and `../NexaEngine/crates/nexa-render-cpu`).
+- **Engine dependency (vendored temporarily):** Minimal **NexaEngine Embedded** crates (`nexa-render-core`, `nexa-render-cpu`, `nexa-font`, plus the OFL-1.1 `NotoSansJP-VariableFont_wght.ttf` font) are vendored under [vendor/nexa-engine/](vendor/nexa-engine/README.md) so this repository builds completely standalone until NexaEngine is published publicly.
 
 ---
 
@@ -87,7 +87,7 @@ Generate a starter configuration file with:
 
 Key sections in `AppConfig` ([src/config.rs](src/config.rs)):
 
-- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.56`), `position_meters` (`[0.0, -0.10, -1.15]`), `pitch_deg` (`5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `fade_in_ms` (`160`), `fade_out_ms` (`240`).
+- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.56`), `position_meters` (`[0.0, -0.10, -1.15]`), `pitch_deg` (`5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
 - **`behavior`:** `display_duration_ms` (`5000`), `max_visible` (`1`), `max_pending` (`16`), `max_cached_icons` (`64`), `max_body_bytes` (`4096`), `max_title_bytes` (`256`), `dedup_window_ms` (`3000`), `burst_window_ms` (`10000`), `burst_max_per_app` (`5`), `do_not_disturb` (`false`), `privacy_mode` (`Off` | `HideBody` | `HideTitleAndBody`), `autostart_with_steamvr` (`false`), `steamvr_health_check_ms` (`2000`).
 - **`filter`:** Case-insensitive per-application allowlist and blocklist rules.
 

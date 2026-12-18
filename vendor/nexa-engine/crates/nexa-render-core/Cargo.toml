@@ -1,0 +1,10 @@
+[package]
+name = "nexa-render-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT OR Apache-2.0"
+description = "Backend-neutral semantic render ABI for NexaEngine (Design Contract v4.2)."
+
+[dependencies]
+raw-window-handle = "0.6"

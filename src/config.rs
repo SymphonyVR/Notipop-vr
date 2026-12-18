@@ -69,7 +69,7 @@ impl Default for OverlayConfig {
             ppd_oversample: 1.20,
             sharpen_strength: 0.35,
             text_scale: 1.0,
-            fade_in_ms: 160,
+            fade_in_ms: 120,
             fade_out_ms: 240,
         }
     }
