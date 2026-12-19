@@ -39,6 +39,8 @@ const BG_TOP: [f32; 4] = [0.008, 0.012, 0.022, 1.0];
 const BG_BOTTOM: [f32; 4] = [0.005, 0.008, 0.014, 1.0];
 const CARD_RIM_TOP: [u8; 3] = [110, 138, 184];
 const CARD_RIM_BOTTOM: [u8; 3] = [44, 58, 82];
+/// Exact SDF rim blend weight at `outside = -0.5`, matching `swizzle_dashboard_sdf_span`.
+const DASHBOARD_STRAIGHT_RIM_WEIGHT: f32 = (0.85 / 1.35) * 0.55;
 
 const SURFACE_PANEL: [f32; 4] = [0.018, 0.026, 0.044, 1.0];
 const SURFACE_HOVER: [f32; 4] = [0.032, 0.048, 0.080, 1.0];
@@ -1936,9 +1938,13 @@ fn swizzle_dashboard_interior_span(src: &[u32], dst: &mut [u8]) {
 
 #[inline(always)]
 fn swizzle_dashboard_border_px(word: u32, br: f32, bg: f32, bb: f32, px: &mut [u8]) {
-    px[0] = (((word >> 16) & 0xFF) as f32 * 0.45 + br * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
-    px[1] = (((word >> 8) & 0xFF) as f32 * 0.45 + bg * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
-    px[2] = ((word & 0xFF) as f32 * 0.45 + bb * 0.55 + 0.5).clamp(0.0, 255.0) as u8;
+    let inv = 1.0 - DASHBOARD_STRAIGHT_RIM_WEIGHT;
+    px[0] = (((word >> 16) & 0xFF) as f32 * inv + br * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
+        .clamp(0.0, 255.0) as u8;
+    px[1] = (((word >> 8) & 0xFF) as f32 * inv + bg * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
+        .clamp(0.0, 255.0) as u8;
+    px[2] = ((word & 0xFF) as f32 * inv + bb * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
+        .clamp(0.0, 255.0) as u8;
     px[3] = 248;
 }
 
@@ -2246,6 +2252,33 @@ mod tests {
             swizzle_dashboard_damage_rects(&words, &mut out, &[bad]);
             assert_eq!(px_at(&out, 0, 0), &[0, 0, 0, 0]);
             assert_eq!(px_at(&out, 500, 360), &[0x11, 0x22, 0x33, 248]);
+        }
+    }
+
+    #[test]
+    fn dashboard_vertical_rim_matches_sdf_corner_band_seamlessly() {
+        let w = DASHBOARD_WIDTH as usize;
+        let h = DASHBOARD_HEIGHT as usize;
+        let card_l = CARD_PAD as usize;
+        let card_t = CARD_PAD as usize;
+        let card_r = w - CARD_PAD as usize;
+        let r_ceil = (CARD_CORNER_RADIUS.ceil() as usize + 2).min((h - CARD_PAD as usize * 2) / 2);
+        let interior_top = card_t + r_ceil;
+        let words = vec![0x0010_2030u32; w * h];
+        let mut out = vec![0u8; w * h * 4];
+        swizzle_dashboard_rounded_rgba8(&words, &mut out);
+        for border_x in [card_l, card_r - 1] {
+            let sdf_off = ((interior_top - 1) * w + border_x) * 4;
+            let str_off = (interior_top * w + border_x) * 4;
+            for c in 0..4 {
+                let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
+                assert!(
+                    diff <= 1,
+                    "dashboard rim seam at x={border_x} ch={c}: sdf={} straight={}",
+                    out[sdf_off + c],
+                    out[str_off + c]
+                );
+            }
         }
     }
 }

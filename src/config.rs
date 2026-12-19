@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -330,15 +331,20 @@ impl AppConfig {
         }
         let body = self.to_ron_string()?;
 
+        static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = file_name.to_os_string();
-        tmp_name.push(".tmp");
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp_path = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
             _ => std::path::PathBuf::from(tmp_name),
         };
 
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&tmp_path)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(body.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -406,8 +412,12 @@ mod tests {
         cfg.overlay.text_scale = 1.25;
 
         cfg.save(&path).expect("atomic save");
-        let tmp_path = dir.join("vr-notifications.ron.tmp");
-        assert!(!tmp_path.exists(), "atomic save must not leave .tmp behind");
+        let leftover_tmps = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0, "atomic save must not leave .tmp behind");
 
         let reloaded = AppConfig::load_or_default(&path).expect("reload");
         assert_eq!(reloaded, cfg);
@@ -415,7 +425,12 @@ mod tests {
         // Overwriting an existing RON file must also succeed atomically without leaving `.tmp`.
         cfg.overlay.pitch_deg = -12.0;
         cfg.save(&path).expect("atomic overwrite");
-        assert!(!tmp_path.exists(), "atomic overwrite must not leave .tmp behind");
+        let leftover_after = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_after, 0, "atomic overwrite must not leave .tmp behind");
         let overwritten = AppConfig::load_or_default(&path).expect("reload overwritten");
         assert_eq!(overwritten.overlay.pitch_deg, -12.0);
 

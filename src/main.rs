@@ -44,6 +44,10 @@ fn run() -> Result<(), String> {
                 print_help();
                 return Ok(());
             }
+            "--version" | "-V" => {
+                println!("vr-notifications {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--identity-relaunched" => {
                 identity_relaunched = true;
             }
@@ -136,6 +140,11 @@ fn run() -> Result<(), String> {
             run_daemon_headless(config, config_path)
         }
         Mode::Daemon => {
+            #[cfg(target_os = "windows")]
+            if is_daemon_already_running() {
+                println!("VR Notification System is already running.");
+                return Ok(());
+            }
             if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
                 return Ok(());
             }
@@ -174,6 +183,7 @@ fn print_help() {
            --register-steamvr-autostart     Register SteamVR application manifest auto-launch\n\
            --unregister-steamvr-autostart   Disable SteamVR application manifest auto-launch\n\
            --unregister-identity            Remove auto-registered Windows Package Identity\n\
+           -V, --version                    Show version\n\
            -h, --help                       Show this help"
     );
 }
@@ -483,6 +493,12 @@ fn run_daemon_headless(config: AppConfig, config_path: PathBuf) -> Result<(), St
 }
 
 fn run_daemon_steamvr(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let Some(_single_instance) = acquire_single_instance_guard()? else {
+        println!("VR Notification System is already running.");
+        return Ok(());
+    };
+
     #[cfg(feature = "steamvr")]
     {
         let presenter = vr_notifications::vr::steamvr::SteamVrOverlay::new();
@@ -492,6 +508,89 @@ fn run_daemon_steamvr(config: AppConfig, config_path: PathBuf) -> Result<(), Str
     {
         run_daemon_headless(config, config_path)
     }
+}
+
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned Win32 mutex handle returned by `CreateMutexW` and closed once.
+            unsafe {
+                let _ = kernel32_mutex::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod kernel32_mutex {
+    use std::ffi::c_void;
+
+    pub const ERROR_ALREADY_EXISTS: u32 = 183;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const DAEMON_MUTEX_NAME: &str = "Local\\NexaVR.Notifications.Daemon.SingleInstance\0";
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn OpenMutexW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn CloseHandle(h_object: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+        pub fn SetLastError(dw_err_code: u32);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_daemon_already_running() -> bool {
+    let name: Vec<u16> = kernel32_mutex::DAEMON_MUTEX_NAME.encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated UTF-16; `OpenMutexW` returns null if mutex does not exist.
+    let handle = unsafe { kernel32_mutex::OpenMutexW(kernel32_mutex::SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` is non-null and owned by this call; release immediately.
+    unsafe {
+        let _ = kernel32_mutex::CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_guard() -> Result<Option<SingleInstanceGuard>, String> {
+    let name: Vec<u16> = kernel32_mutex::DAEMON_MUTEX_NAME.encode_utf16().collect();
+    // SAFETY: Clear any stale thread-local Win32 error before `CreateMutexW`, which uses
+    // `ERROR_ALREADY_EXISTS` to distinguish opening an existing mutex from creating a new one.
+    unsafe {
+        kernel32_mutex::SetLastError(0);
+    }
+    // SAFETY: `name` is NUL-terminated UTF-16; null security attributes use default process DACL.
+    let handle = unsafe { kernel32_mutex::CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // SAFETY: `GetLastError` immediately inspects the result of `CreateMutexW` on this thread.
+    let last_err = unsafe { kernel32_mutex::GetLastError() };
+    if handle.is_null() {
+        return Err(format!(
+            "failed to create single-instance mutex (Win32 error {last_err})"
+        ));
+    }
+    if last_err == kernel32_mutex::ERROR_ALREADY_EXISTS {
+        // SAFETY: `handle` is non-null and owned by this call; release before exiting cleanly.
+        unsafe {
+            let _ = kernel32_mutex::CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard(handle)))
 }
 
 fn run_daemon_with_presenter<P: VrPresenter>(

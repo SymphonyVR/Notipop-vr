@@ -9,12 +9,14 @@ Notifications appear smoothly in your field of view, stay readable without distr
 ## Key Features
 
 - **Event-driven, zero-idle overhead:** Subscribes to Windows `UserNotificationListener` events instead of polling. Performs **0 renders** and **0 texture uploads** while idle or displaying a static card; SteamVR handles head-tracking and fade opacity (`SetOverlayAlpha`).
-- **CPU-only NexaEngine Embedded rendering:** Rasterizes offscreen rounded-card RGBA8 overlays without creating a DX11/Vulkan/WGPU device, keeping VRAM usage at **0 B** in-process and private RAM around **10–16 MiB**.
+- **CPU-only NexaEngine Embedded rendering:** Rasterizes offscreen rounded-card RGBA8 overlays without creating a DX11/Vulkan/WGPU device, keeping in-process VRAM at **0 B** and private RAM around **15.9 MiB** idle (`24.75 MiB` while the SteamVR Dashboard settings tab is open, `24.95 MiB` peak commit).
 - **VR-accessible typography & optics:**
   - `3.2:1` card layout (`0.41 m` wide at `0.85 m`, `-5°` pitch, `0.15` curvature) with `~1.45°` title and `~1.13°` body angular height (above the `≥1.0°` comfortable VR legibility threshold) and WCAG AAA (`>13:1`) dark-slate contrast.
-  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `640×200` / `0.49 MiB` on Pico Neo 3 Pro), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
+  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `~640×200` / `0.49 MiB` at default `0.85 m` placement on Pico Neo 3 Pro, or `648×204` / `0.50 MiB` in the `render_benchmark` HMD-matched reference profile), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
   - **AVX2 `fearless_simd` CPU CAS sharpening:** Zero-allocation, branchless, edge-clamped 5-tap Q5 sharpening (`155.7 µs` at `648×204`, `6.48×` faster than scalar) with strict `[min, max]` neighbor clamping for zero ringing halos.
-- **Zero-ceremony Windows Package Identity:** Automatically registers a sparse package identity on first launch (Windows Developer Mode, no certificates or UAC prompt required) and cleanly removes it with `--unregister-identity`.
+- **Per-notification custom images & crisp rounded frames:** Two-tier icon pipeline reads per-notification custom images (e.g., Discord sender avatars / PFPs, hero/inline images) from Windows' local `wpndatabase.db` read-only via `System32\winsqlite3.dll`, falling back to cached WinRT app logos, and applies smooth anti-aliased concentric rounded corners (or circular crops when `hint-crop="circle"` is set) so full-bleed square images fit cleanly inside the rounded icon frame.
+- **Standable-style SteamVR Dashboard Settings tab:** Click the **VR Notifications** icon on the SteamVR taskbar to adjust position (`X`/`Y`/distance), `Pitch`/`Yaw`, `Face Eyes` auto-orientation, physical width, text scale, opacity, curvature, CAS sharpness, display duration, anchor presets (`Top`, `Center`, `Bottom`, `Bottom-Left`, `Bottom-Right`), `Auto PPD`, `DND`, `Privacy`, and `Autostart` against a live 3D Preview Card — with explicit `Apply` / `Save` / `Revert` / `Defaults` controls and lazy renderer teardown (`0 B` dashboard buffers when closed).
+- **Zero-ceremony Windows Package Identity & single-instance guard:** Automatically registers a sparse package identity on first launch (Windows Developer Mode, no certificates or UAC prompt required), prevents duplicate daemon collisions via a Windows named mutex, and cleanly unregisters with `--unregister-identity`.
 - **Bounded, privacy-first notification core:**
   - Per-application allowlists/blocklists, deduplication, burst protection, bounded queue (`16` pending), bounded LRU icon cache (`64` icons), Do-Not-Disturb, and privacy masking (`Off`, `HideBody`, `HideTitleAndBody`).
   - Notification titles and bodies are kept strictly local, redacted from debug output/diagnostics, never persisted to disk, and never dismissed from Windows Action Center when hidden in VR.
@@ -64,15 +66,17 @@ Optional preview without a headset:
 
 | Option | Description |
 | --- | --- |
-| `--config <PATH>` | Load RON configuration file (default: `vr-notifications.ron`) |
+| `--config <PATH>` | Load/save RON configuration file (default: `<exe_dir>/vr-notifications.ron`) |
 | `--write-default-config <PATH>` | Write default RON configuration to `<PATH>` and exit |
 | `--render-preview <OUT.png>` | Render a sample notification card via NexaEngine CPU to PNG |
+| `--render-dashboard-preview <OUT.png>` | Render the SteamVR Dashboard settings panel preview to PNG |
 | `--probe-windows` | Verify Windows Package Identity, WinRT listener access, and sanitized logo diagnostics |
 | `--probe-steamvr` | Connect to SteamVR and display a sample rendered overlay card |
 | `--dry-run` | Run live Windows listener against a headless presenter (no SteamVR) |
 | `--register-steamvr-autostart` | Generate `%LOCALAPPDATA%\vr-notifications\steamvr\vr-notifications.vrmanifest` for the running executable and enable SteamVR auto-launch |
 | `--unregister-steamvr-autostart` | Disable SteamVR auto-launch |
 | `--unregister-identity` | Remove the auto-registered Windows sparse Package Identity |
+| `-V`, `--version` | Show version |
 | `-h`, `--help` | Show CLI usage |
 
 ---
@@ -95,17 +99,17 @@ Key sections in `AppConfig` ([src/config.rs](src/config.rs)):
 
 ## Performance Summary
 
-Measured on **Intel Core i7-8750H** (`31.8 GiB RAM`, Windows 11, release `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) via `cargo bench --bench render_benchmark`:
+Measured offline on **Intel Core i7-8750H** (`31.8 GiB RAM`, Windows 11, release `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) via `cargo bench --bench render_benchmark` (with architectural idle/upload invariants verified in `tests/integration.rs`):
 
 | Metric | Target | Measured |
 | --- | --- | --- |
-| Idle CPU / renders / uploads | `<0.1%` / `0` / `0` | `~0.0%` (OS wait) / `0` / `0` |
-| HMD-matched payload (`648×204` RGBA8) | `≤1.00 MiB` | **`0.50 MiB`** |
+| Idle rendering operations & texture uploads | `0` / `0` | **`0`** / **`0`** (verified in integration tests; daemon blocks on OS `recv_timeout`) |
+| HMD-matched benchmark payload (`648×204` RGBA8) | `≤1.00 MiB` | **`0.50 MiB`** |
 | Warm render — English (`648×204`, `CAS=0.35`, distinct text) | `≤2 ms` med / `≤5 ms` p99 | **`1.405 ms`** med / **`2.831 ms`** p99 |
 | Warm render — Multilingual CJK+Emoji (`648×204`, `CAS=0.35`) | `≤2 ms` med / `≤5 ms` p99 | **`1.626 ms`** med / **`2.955 ms`** p99 |
 | Isolated AVX2 CAS (`648×204` / `1024×320`, `strength=0.35`) | Low latency, `0` allocs | **`155.7 µs`** (`6.48×` vs scalar) / **`391.8 µs`** (`7.03×` vs scalar), **`0`** allocs |
 | Steady-state repeated render allocations (`n=50`) | `0` allocs | **`0`** allocs (`0 B`) |
-| Private RAM (`64× 128×128` icons + `600` burst renders) | `≤32 MiB`, no growth | **`15.89 MiB`** (`+0.00 MiB` across 600 bursts) |
+| Private RAM (`64× 128×128` icons + `600` burst renders / Dashboard open) | `≤32 MiB`, no growth | **`15.89 MiB`** (`+0.00 MiB` bursts) / **`24.75 MiB`** dashboard active (`24.95 MiB` peak commit) |
 
 ---
 
@@ -120,6 +124,9 @@ cargo test --lib --test integration
 
 # Release benchmark (isolated CAS + multi-profile raster + memory qualification)
 cargo bench --bench render_benchmark
+
+# Build & package portable Windows x64 release zip + SHA256SUMS.txt (includes required licenses)
+.\packaging\package-release.ps1
 ```
 
 ---
@@ -139,6 +146,7 @@ cargo bench --bench render_benchmark
 │   ├── ui/                   # Accessible VR card layout & NexaEngine CPU + AVX2 CAS renderer
 │   └── vr/                   # SteamVR OpenVR overlay presenter & headless presenter
 ├── packaging/
+│   ├── package-release.ps1   # Portable Windows x64 release archive + SHA-256 bundler
 │   ├── windows/              # AppxManifest, exe manifest, MSIX packaging helper script
 │   └── steamvr/              # SteamVR application manifest for optional auto-launch
 ├── tests/integration.rs      # End-to-end headless & resilience tests
@@ -159,4 +167,5 @@ cargo bench --bench render_benchmark
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**.
+Dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+The embedded fallback font (`NotoSansJP-VariableFont_wght.ttf`) is licensed under **SIL Open Font License 1.1** ([OFL-NotoSansJP.txt](vendor/nexa-engine/assets/fonts/OFL-NotoSansJP.txt)), which is bundled automatically in release archives created by `packaging/package-release.ps1`.

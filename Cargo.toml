@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.98.1"
 description = "Lightweight standalone VR notification forwarder powered by NexaEngine Embedded"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/SymphonyVR/OVR-Notification-System"
+readme = "README.md"
+keywords = ["vr", "steamvr", "openvr", "notifications", "overlay"]
+categories = ["os::windows-apis", "rendering"]
 
 [lib]
 name = "vr_notifications"

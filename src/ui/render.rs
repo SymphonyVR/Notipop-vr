@@ -107,6 +107,9 @@ const ICON_BORDER_BOTTOM: [f32; 4] = [0.03, 0.04, 0.07, 0.85];
 // Subtle glass rim border color in sRGB bytes used on the outer 1.25px card contour.
 const CARD_BORDER_TOP_RGB: [u8; 3] = [116, 142, 184];
 const CARD_BORDER_BOTTOM_RGB: [u8; 3] = [48, 62, 86];
+/// Exact SDF rim blend weight at `outside = -0.5` (first interior pixel along straight edges),
+/// matching `swizzle_sdf_span` (`((-0.5 + 1.35) / 1.35) * 0.55`) with zero corner-to-edge seam.
+const STRAIGHT_RIM_WEIGHT: f32 = (0.85 / 1.35) * 0.55;
 
 impl EmbeddedNotificationRenderer {
     /// Initialize a standalone offscreen notification renderer for `config`.
@@ -703,6 +706,8 @@ impl EmbeddedNotificationRenderer {
             self.textures.apply(&[TextureEvent::Remove(old_handle)]);
         }
 
+        // `AppIcon` constructors apply concentric rounded/circular corner masks once at decode or
+        // creation time, so every texture upload adopts `icon.bgra` with guaranteed zero-copy sharing.
         let handle = self.world.create_texture(TextureMeta {
             format: TextureFormat::Bgra8Unorm,
             width: icon.width,
@@ -1173,7 +1178,7 @@ fn swizzle_rounded_rgba8(
             write_border_pixel(
                 words[row_word_off + card_l],
                 border_rgb,
-                0.55,
+                STRAIGHT_RIM_WEIGHT,
                 base_alpha_u8,
                 premultiplied,
                 &mut out[row_out_off + card_l * 4..row_out_off + (card_l + 1) * 4],
@@ -1188,7 +1193,7 @@ fn swizzle_rounded_rgba8(
             write_border_pixel(
                 words[row_word_off + card_r - 1],
                 border_rgb,
-                0.55,
+                STRAIGHT_RIM_WEIGHT,
                 base_alpha_u8,
                 premultiplied,
                 &mut out[row_out_off + (card_r - 1) * 4..row_out_off + card_r * 4],
@@ -1584,5 +1589,107 @@ mod tests {
         cfg.auto_match_hmd_ppd = false;
         renderer.reconfigure(&cfg);
         assert_eq!(renderer.dimensions(), (cfg.width_px, cfg.height_px));
+    }
+
+    #[test]
+    fn full_bleed_square_icon_corners_stay_concentric_inside_icon_box() {
+        // Bright red opaque 128x128 square icon constructed directly via `from_rgba8`
+        // (occupying 100% of its pixels) must NOT bleed into `icon_box`'s rounded corners.
+        let cfg = OverlayConfig {
+            sharpen_strength: 0.0,
+            ..Default::default()
+        };
+        let mut renderer = EmbeddedNotificationRenderer::new(&cfg);
+        let n = Notification {
+            id: NotificationId(9),
+            app_id: "com.test.fullbleed".into(),
+            app_name: "SquareApp".into(),
+            title: "Corner Fit".into(),
+            body: "Full-bleed icon corners must stay inside the rounded icon frame.".into(),
+            created_at: SystemTime::now(),
+            icon_key: None,
+        };
+        let mut red_rgba = vec![0u8; 128 * 128 * 4];
+        for px in red_rgba.as_chunks_mut::<4>().0 {
+            *px = [250, 20, 20, 255];
+        }
+        let icon = AppIcon::from_rgba8(128, 128, &red_rgba, 1).expect("icon");
+        let img_rect = renderer.layout.icon_image;
+        let rgba = renderer.render_notification(&n, Some(&icon), SystemTime::now());
+        let w = cfg.width_px as usize;
+
+        // All 4 corners of `icon_image` lie outside the concentric rounded corner arc, so each
+        // must show the dark slate card/icon_box background (low red), NOT bright red (250).
+        let corners = [
+            ("TL", img_rect.x, img_rect.y),
+            ("TR", img_rect.x + img_rect.w - 1, img_rect.y),
+            ("BL", img_rect.x, img_rect.y + img_rect.h - 1),
+            ("BR", img_rect.x + img_rect.w - 1, img_rect.y + img_rect.h - 1),
+        ];
+        for (label, cx, cy) in corners {
+            let off = (cy as usize * w + cx as usize) * 4;
+            assert!(
+                rgba[off] < 90,
+                "full-bleed icon {label} corner leaked outside rounded frame: rgb=({},{},{})",
+                rgba[off],
+                rgba[off + 1],
+                rgba[off + 2]
+            );
+        }
+        // All 4 straight-edge midpoints and center must display the bright red icon cleanly
+        // (proving we did not over-clip straight edges).
+        let mid_x = img_rect.x + img_rect.w / 2;
+        let mid_y = img_rect.y + img_rect.h / 2;
+        for (label, px, py) in [
+            ("top-mid", mid_x, img_rect.y + 1),
+            ("bot-mid", mid_x, img_rect.y + img_rect.h - 2),
+            ("left-mid", img_rect.x + 1, mid_y),
+            ("right-mid", img_rect.x + img_rect.w - 2, mid_y),
+            ("center", mid_x, mid_y),
+        ] {
+            let off = (py as usize * w + px as usize) * 4;
+            assert!(
+                rgba[off] > 220 && rgba[off + 1] < 50,
+                "icon {label} color unexpected: rgb=({},{},{})",
+                rgba[off],
+                rgba[off + 1],
+                rgba[off + 2]
+            );
+        }
+        // Uploading to `TexturePixelMirror` must share the exact `Arc<Vec<u8>>` zero-copy.
+        assert_eq!(
+            Arc::strong_count(&icon.bgra),
+            2,
+            "TexturePixelMirror must adopt icon.bgra zero-copy without cloning"
+        );
+    }
+
+    #[test]
+    fn card_vertical_rim_matches_sdf_corner_band_seamlessly() {
+        let w = 256u32;
+        let h = 128u32;
+        let card = PixelRect { x: 4, y: 4, w: 248, h: 120 };
+        let radius = 20.0f32;
+        let r_ceil = (radius.ceil() as usize + 2).min((card.h as usize) / 2);
+        let interior_top = card.y as usize + r_ceil;
+        let words = vec![0x0010_2030u32; (w * h) as usize];
+        let mut out = vec![0u8; (w * h * 4) as usize];
+
+        for premul in [false, true] {
+            swizzle_rounded_rgba8(&words, &mut out, w, h, card, radius, 0.96, premul);
+            for border_x in [card.x as usize, (card.x + card.w - 1) as usize] {
+                let sdf_off = ((interior_top - 1) * w as usize + border_x) * 4;
+                let str_off = (interior_top * w as usize + border_x) * 4;
+                for c in 0..4 {
+                    let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
+                    assert!(
+                        diff <= 1,
+                        "rim seam at x={border_x} ch={c} (premul={premul}): sdf={} straight={}",
+                        out[sdf_off + c],
+                        out[str_off + c]
+                    );
+                }
+            }
+        }
     }
 }

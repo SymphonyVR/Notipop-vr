@@ -70,9 +70,21 @@ impl fmt::Debug for AppIcon {
 }
 
 impl AppIcon {
-    /// Build an `AppIcon` from tightly packed straight RGBA8 bytes, converting once
-    /// into BGRA8 so the CPU renderer mirror can adopt the `Arc<Vec<u8>>` zero-copy.
+    /// Build an `AppIcon` from tightly packed straight RGBA8 bytes, converting once into BGRA8
+    /// and applying the concentric rounded-rect corner mask so full-bleed square icons fit
+    /// cleanly inside the notification card's rounded icon frame while enabling 100% zero-copy
+    /// `Arc::clone` adoption into `TexturePixelMirror`.
     pub fn from_rgba8(width: u32, height: u32, rgba: &[u8], revision: u64) -> Option<Self> {
+        Self::from_rgba8_inner(width, height, rgba, revision, true)
+    }
+
+    fn from_rgba8_inner(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        revision: u64,
+        apply_rounded_corners: bool,
+    ) -> Option<Self> {
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         if width == 0 || height == 0 || rgba.len() != expected {
             return None;
@@ -80,6 +92,14 @@ impl AppIcon {
         let mut bgra = Vec::with_capacity(expected);
         for px in rgba.as_chunks::<4>().0 {
             bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        if apply_rounded_corners {
+            apply_rounded_rect_alpha_mask_bytes(
+                &mut bgra,
+                width,
+                height,
+                ICON_INNER_CORNER_RADIUS_RATIO,
+            );
         }
         Some(Self {
             width,
@@ -96,8 +116,10 @@ impl AppIcon {
         Self::decode_encoded_with_options(bytes, max_edge, false, revision)
     }
 
-    /// Decode an encoded image blob into a bounded square `AppIcon`, optionally applying a
-    /// smooth 1px anti-aliased circular alpha mask (`hint-crop="circle"`).
+    /// Decode an encoded image blob into a bounded square `AppIcon`, applying either a smooth
+    /// 1px anti-aliased circular alpha mask (`hint-crop="circle"`) or a concentric rounded-rect
+    /// alpha mask matching the notification card's icon frame so full-bleed square images never
+    /// poke out past the rounded corners of `icon_box`.
     pub fn decode_encoded_with_options(
         bytes: &[u8],
         max_edge: u32,
@@ -119,8 +141,97 @@ impl AppIcon {
         let mut rgba = resized.to_rgba8();
         if circle_crop {
             apply_circle_alpha_mask(&mut rgba);
+            // Circle crop is strictly inscribed inside the rounded-rect corner arc; skip redundant corner pass.
+            Self::from_rgba8_inner(rgba.width(), rgba.height(), rgba.as_raw(), revision, false)
+        } else {
+            Self::from_rgba8_inner(rgba.width(), rgba.height(), rgba.as_raw(), revision, true)
         }
-        Self::from_rgba8(rgba.width(), rgba.height(), rgba.as_raw(), revision)
+    }
+}
+
+/// Concentric inner corner radius ratio for notification icons inside `icon_box`.
+///
+/// `icon_box` uses radius `0.22 * box_w` with `icon_inset ≈ 6 / 184 * box_w`, giving an exact
+/// concentric inner radius of `(0.22 * box_w - inset) / image_w ≈ 0.200` across all supported
+/// resolutions (`256×96` through `2048×1024`). `0.202` stays strictly concentric inside the frame.
+pub const ICON_INNER_CORNER_RADIUS_RATIO: f32 = 0.202;
+
+/// Apply a crisp 1px anti-aliased rounded-rect alpha mask in-place across the 4 corner regions
+/// of a tightly packed 4-byte-per-pixel RGBA8 or BGRA8 image (alpha at byte index `3`).
+///
+/// Existing transparency is preserved (`alpha * cov`); opaque pixels strictly outside the
+/// rounded corner arc are zeroed completely (`[0, 0, 0, 0]`) so bilinear upscaling never bleeds
+/// dark or colored corner fringes. Interior rows/columns and `qx <= 0 || qy <= 0` pixels are
+/// skipped completely, and `sqrt()` runs only on the 1px anti-aliased corner arc.
+pub(crate) fn apply_rounded_rect_alpha_mask_bytes(
+    raw: &mut [u8],
+    width: u32,
+    height: u32,
+    radius_ratio: f32,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || !radius_ratio.is_finite() || radius_ratio <= 0.0 {
+        return;
+    }
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if raw.len() < expected {
+        return;
+    }
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = (w.min(h) as f32 * radius_ratio).clamp(0.0, cx.min(cy));
+    if r <= 0.0 {
+        return;
+    }
+    let r_ceil = (r.ceil() as usize).min(w / 2).min(h / 2);
+    if r_ceil == 0 {
+        return;
+    }
+    let inner_x = cx - r;
+    let inner_y = cy - r;
+    let r_outer = r + 0.5;
+    let r_outer_sq = r_outer * r_outer;
+    let r_inner = (r - 0.5).max(0.0);
+    let r_inner_sq = r_inner * r_inner;
+
+    let y_bands = [0..r_ceil, (h - r_ceil)..h];
+    let x_bands = [0..r_ceil, (w - r_ceil)..w];
+    for y_band in y_bands {
+        for y in y_band {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - inner_y;
+            if qy <= 0.0 {
+                continue;
+            }
+            let qy2 = qy * qy;
+            let row_off = y * w * 4;
+            for x_band in &x_bands {
+                for x in x_band.clone() {
+                    let px = x as f32 + 0.5;
+                    let qx = (px - cx).abs() - inner_x;
+                    if qx <= 0.0 {
+                        continue;
+                    }
+                    let d2 = qx * qx + qy2;
+                    if d2 <= r_inner_sq {
+                        continue;
+                    }
+                    let px_off = row_off + x * 4;
+                    if d2 >= r_outer_sq {
+                        raw[px_off..px_off + 4].fill(0);
+                    } else {
+                        let a = raw[px_off + 3];
+                        if a > 0 {
+                            let cov = (r_outer - d2.sqrt()).clamp(0.0, 1.0);
+                            raw[px_off + 3] = (f32::from(a) * cov + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -475,5 +586,31 @@ mod tests {
         // Center pixel (16, 16) must remain fully opaque with BGRA channel order [40, 120, 200, 255].
         let center_off = (16 * 32 + 16) * 4;
         assert_eq!(&icon.bgra[center_off..center_off + 4], &[40, 120, 200, 255]);
+    }
+
+    #[test]
+    fn decode_encoded_applies_concentric_rounded_corners_to_full_bleed_square_icons() {
+        let img = image::RgbaImage::from_pixel(128, 128, image::Rgba([220, 90, 60, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let icon = AppIcon::decode_encoded(&png, 192, 1).expect("decode");
+        assert_eq!((icon.width, icon.height), (128, 128));
+        // All 4 sharp outer corners must be fully cleared [0, 0, 0, 0].
+        for (x, y) in [(0usize, 0usize), (127, 0), (0, 127), (127, 127)] {
+            let off = (y * 128 + x) * 4;
+            assert_eq!(&icon.bgra[off..off + 4], &[0, 0, 0, 0], "corner ({x},{y}) not masked");
+        }
+        // Straight edge midpoints and center must remain 100% opaque.
+        for (x, y) in [(64usize, 0usize), (64, 127), (0, 64), (127, 64), (64, 64)] {
+            let off = (y * 128 + x) * 4;
+            assert_eq!(icon.bgra[off + 3], 255, "edge/center ({x},{y}) should stay opaque");
+        }
+        // `AppIcon::from_rgba8` also masks opaque corners in-place so zero-copy upload holds universally.
+        let raw_sq = vec![255u8; 128 * 128 * 4];
+        let raw_icon = AppIcon::from_rgba8(128, 128, &raw_sq, 2).expect("from_rgba8");
+        assert_eq!(&raw_icon.bgra[0..4], &[0, 0, 0, 0]);
+        assert_eq!(raw_icon.bgra[(64 * 128 + 64) * 4 + 3], 255);
     }
 }
