@@ -933,3 +933,177 @@ fn dashboard_hover_emits_zero_uploads_and_disconnect_avoids_busy_spin() {
         "disconnected presenter must not busy-spin on queued dashboard submit, got {disconnected_wait:?}"
     );
 }
+
+#[test]
+fn raw_bgra8_app_logo_adopts_zero_copy_and_masks_corners() {
+    let t0 = Instant::now();
+    let cfg = AppConfig::default();
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), t0);
+
+    let mut bgra = vec![0u8; 64 * 64 * 4];
+    for px in bgra.as_chunks_mut::<4>().0 {
+        *px = [30, 140, 240, 255];
+    }
+    // Verify `AppIcon::from_bgra8_owned` directly zeroes outer corner alpha and preserves center.
+    let direct_icon = AppIcon::from_bgra8_owned(64, 64, bgra.clone(), 1).expect("bgra icon");
+    assert_eq!(&direct_icon.bgra[0..4], &[0, 0, 0, 0]);
+    let center_off = (32 * 64 + 32) * 4;
+    assert_eq!(&direct_icon.bgra[center_off..center_off + 4], &[30, 140, 240, 255]);
+
+    let img = NotificationImage::app_logo_bgra8(64, 64, bgra);
+
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(901, "com.test.rawbgra", "RawBGRA", "Title", "Body"),
+            icon: Some(img),
+        },
+        t0 + Duration::from_millis(50),
+        SystemTime::now(),
+    );
+
+    assert_eq!(app.presenter().submit_count, 1);
+    assert!(
+        app.cached_icon_apps_handle()
+            .lock()
+            .unwrap()
+            .contains("com.test.rawbgra")
+    );
+    assert!(AppIcon::from_bgra8_owned(256, 256, vec![0u8; 256 * 256 * 4], 1).is_none());
+}
+
+#[test]
+fn dashboard_backend_selector_syncs_live_with_fallback_and_blocks_unavailable() {
+    use std::sync::mpsc;
+    use vr_notifications::config::ListenerBackendMode;
+    use vr_notifications::platform::{ActiveListenerBackend, BackendStatus, ListenerCommand};
+    use vr_notifications::ui::dashboard::ControlId;
+
+    let t0 = Instant::now();
+    let sys = SystemTime::now();
+    let cfg = AppConfig::default().validated();
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), t0);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ListenerCommand>();
+    app.set_listener_control(
+        cmd_tx,
+        BackendStatus {
+            active: Some(ActiveListenerBackend::WinRt),
+            winrt_available: true,
+            wpndb_available: true,
+        },
+    );
+
+    // 1. Open Dashboard and switch to Appearance & Behavior tab.
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t1 = t0 + Duration::from_secs(3);
+    app.tick(t1, sys);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 400.0, y: 112.0 });
+    let t2 = t1 + Duration::from_millis(60);
+    app.tick(t2, sys);
+    assert!(app.dashboard_state().is_control_enabled(ControlId::BackendAuto));
+    assert!(app.dashboard_state().is_control_enabled(ControlId::BackendWinRt));
+    assert!(app.dashboard_state().is_control_enabled(ControlId::BackendWpnDb));
+
+    // 2. Click WpnDB (x=890, y=574) -> staged changes only, zero ListenerCommand sent before Apply.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 890.0, y: 574.0 });
+    let t3 = t2 + Duration::from_millis(60);
+    app.tick(t3, sys);
+    assert_eq!(app.dashboard_status(), PersistenceStatus::UnappliedAndUnsaved);
+    assert_eq!(
+        app.dashboard_state().staged.behavior.listener_backend,
+        ListenerBackendMode::WpnDb
+    );
+    assert!(cmd_rx.try_recv().is_err(), "backend switch must wait for explicit Apply/Save");
+
+    // 3. Click Apply (x=788, y=660) -> sends SetBackendMode(WpnDb) immediately.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
+    let t4 = t3 + Duration::from_millis(60);
+    app.tick(t4, sys);
+    assert_eq!(
+        cmd_rx.try_recv(),
+        Ok(ListenerCommand::SetBackendMode(ListenerBackendMode::WpnDb))
+    );
+    assert_eq!(app.config().behavior.listener_backend, ListenerBackendMode::WpnDb);
+
+    // 4. Simulate runtime Dev Mode / WinRT revocation while Dashboard tab is open.
+    let submits_before_revoke = app.presenter().dashboard_submit_count;
+    let t5 = t4 + Duration::from_millis(60);
+    app.handle_platform_event(
+        PlatformEvent::BackendStatusChanged(BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: false,
+            wpndb_available: true,
+        }),
+        t5,
+        sys,
+    );
+    app.tick(t5, sys);
+    assert_eq!(
+        app.presenter().dashboard_submit_count,
+        submits_before_revoke + 1,
+        "live BackendStatusChanged while Appearance tab is open must redraw immediately"
+    );
+    assert!(
+        !app.dashboard_state().is_control_enabled(ControlId::BackendWinRt),
+        "revoked WinRT backend must be disabled"
+    );
+
+    // 5. Clicking grayed-out WinRT (x=698, y=574) must be completely non-selectable (0 redraws, 0 mutation).
+    let submits_after_revoke = app.presenter().dashboard_submit_count;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 698.0, y: 574.0 });
+    let t6 = t5 + Duration::from_millis(60);
+    app.tick(t6, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, submits_after_revoke);
+    assert_eq!(
+        app.dashboard_state().staged.behavior.listener_backend,
+        ListenerBackendMode::WpnDb
+    );
+    assert!(cmd_rx.try_recv().is_err());
+
+    // 6. Simulate WinRT recovery -> WinRT becomes selectable again and Apply dispatches switch.
+    let t7 = t6 + Duration::from_millis(60);
+    app.handle_platform_event(
+        PlatformEvent::BackendStatusChanged(BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: true,
+            wpndb_available: true,
+        }),
+        t7,
+        sys,
+    );
+    app.tick(t7, sys);
+    assert!(app.dashboard_state().is_control_enabled(ControlId::BackendWinRt));
+
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 698.0, y: 574.0 });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
+    let t8 = t7 + Duration::from_millis(60);
+    app.tick(t8, sys);
+    assert_eq!(
+        cmd_rx.try_recv(),
+        Ok(ListenerCommand::SetBackendMode(ListenerBackendMode::WinRt))
+    );
+
+    // 7. Clicking Defaults resets listener_backend back to Auto.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 650.0, y: 660.0 });
+    let t9 = t8 + Duration::from_millis(60);
+    app.tick(t9, sys);
+    assert_eq!(
+        app.dashboard_state().staged.behavior.listener_backend,
+        ListenerBackendMode::Auto
+    );
+}

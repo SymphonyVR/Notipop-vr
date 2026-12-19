@@ -78,6 +78,40 @@ impl AppIcon {
         Self::from_rgba8_inner(width, height, rgba, revision, true)
     }
 
+    /// Adopt an owned tightly packed straight BGRA8 buffer directly (zero reallocation and zero
+    /// RGB<->BGR swizzle), applying the concentric rounded-rect corner mask in-place.
+    /// Rejects dimensions exceeding [`MAX_DECODED_ICON_EDGE`] to preserve icon-cache memory bounds.
+    pub fn from_bgra8_owned(
+        width: u32,
+        height: u32,
+        mut bgra: Vec<u8>,
+        revision: u64,
+    ) -> Option<Self> {
+        if width == 0
+            || height == 0
+            || width > MAX_DECODED_ICON_EDGE
+            || height > MAX_DECODED_ICON_EDGE
+        {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if bgra.len() != expected {
+            return None;
+        }
+        apply_rounded_rect_alpha_mask_bytes(
+            &mut bgra,
+            width,
+            height,
+            ICON_INNER_CORNER_RADIUS_RATIO,
+        );
+        Some(Self {
+            width,
+            height,
+            bgra: Arc::new(bgra),
+            revision,
+        })
+    }
+
     fn from_rgba8_inner(
         width: u32,
         height: u32,

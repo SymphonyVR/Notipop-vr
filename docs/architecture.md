@@ -1,19 +1,23 @@
-# VR Notification System — Architecture
+# Notipop-VR — Architecture
 
 ## Overview
 
-`vr-notifications` is a standalone, event-driven Rust desktop utility that captures operating-system notifications and renders them as a headset-relative VR overlay powered by **NexaEngine Embedded** (`nexa-render-core` + `nexa-render-cpu` + `nexa-font`) and **SteamVR OpenVR** (`openvr_sys`).
+**Notipop-VR** (`notipop-vr`) is a standalone, event-driven Rust desktop utility that captures operating-system notifications and renders them as a headset-relative VR overlay powered by **NexaEngine Embedded** (`nexa-render-core` + `nexa-render-cpu` + `nexa-font`) and **SteamVR OpenVR** (`openvr_sys`).
 
 No gameplay ECS, Scene System, physics, audio, video, Tokio runtime, window event loop, or application-owned GPU device is initialized.
 
 ## Data Flow
 
 ```text
-Windows WinRT UserNotificationListener (COINIT_MULTITHREADED)
-  │  PlatformEvent (sync_channel, event-driven NotificationChanged)
-  │  ├─ Tier 1: read-only wpndatabase.db toast XML (custom PFP / hero / inline image)
-  │  └─ Tier 2: WinRT AppDisplayInfo::GetLogo (cached per app_id)
-  ▼
+Windows Notification Listener (static concrete enum: WinRt | WpnDb, zero dyn)
+  ├─ Path A (Package Identity / Dev Mode): WinRT UserNotificationListener (COINIT_MULTITHREADED)
+  │    ├─ Tier 1: read-only wpndatabase.db toast XML (custom PFP / hero / inline image)
+  │    └─ Tier 2: WinRT AppDisplayInfo::GetLogo (cached per app_id)
+  └─ Path B (Zero-Dev-Mode Portable Fallback): Overlapped ReadDirectoryChangesW + winsqlite3.dll
+       ├─ Event-driven kernel wait on %LOCALAPPDATA%\Microsoft\Windows\Notifications\ (0% idle CPU)
+       ├─ Tier 1: local <image> directly from wpndatabase.db toast Payload XML
+       └─ Tier 2: shell:AppsFolder (IShellItem + IShellItemImageFactory) display name & 192×192 RGBA8 icon
+  ▼ PlatformEvent (sync_channel)
 NotificationApp<P: VrPresenter> (static generic dispatch, zero dyn)
   ├─ NotificationFilter  (DND, pause, allowlist/blocklist, UTF-8 truncation, privacy)
   ├─ IconCache           (bounded LRU <= 64 decoded BGRA8 icons, concentric rounded/circle corners)
@@ -43,10 +47,11 @@ NotificationApp<P: VrPresenter> (static generic dispatch, zero dyn)
 
 ## Windows Packaging & SteamVR Integration
 
-- **Automatic Windows Package Identity (`src/platform/windows.rs` & `packaging/windows/`):**
-  - `vr-notifications.exe.manifest` is embedded at link time via `build.rs` (`/MANIFEST:EMBED`).
-  - `AppxManifest.xml` declares `uap10:AllowExternalContent`, `rescap:runFullTrust`, and `uap3:userNotificationListener`.
-  - On first launch without Package Identity (Developer Mode enabled), `vr-notifications.exe` stages the embedded manifest in `%LOCALAPPDATA%\vr-notifications\identity\`, registers it via WinRT `PackageManager::RegisterPackageByUriAsync`, and relaunches itself once; `--unregister-identity` removes it cleanly.
+- **Dual-Backend Windows Notification Capture (`src/platform/windows.rs`, `src/platform/wpn_listener.rs`):**
+  - Default `listener_backend: Auto` (configurable in `notipop-vr.ron`, via `--listener-backend`, or live in the SteamVR Dashboard **Appearance & Behavior** tab) checks whether Windows Package Identity is already active or **Developer Mode** is enabled (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock\AllowDevelopmentWithoutDevLicense`):
+    - **When available:** stages the embedded `AppxManifest.xml` in `%LOCALAPPDATA%\vr-notifications\identity\`, registers via `PackageManager::RegisterPackageByUriAsync`, relaunches once, and runs the official WinRT `UserNotificationListener` (`--unregister-identity` removes it cleanly).
+    - **When Developer Mode is disabled (or registration/access is unavailable):** skips AppX registration/relaunch completely and starts the portable `wpndatabase.db` watcher (`ReadDirectoryChangesW` + `System32\winsqlite3.dll` + `shell:AppsFolder` `IShellItemImageFactory`), requiring zero Developer Mode, zero MSIX, and zero admin privileges.
+    - **Live supervision & UI sync:** `WindowsNotificationListener` runs a bounded 5 s availability monitor (0% idle CPU) + `ListenerCommand` channel so switching modes in Settings takes effect immediately, and runtime Developer Mode or WinRT Notification Access revocation automatically falls back to `WpnDB` and emits `PlatformEvent::BackendStatusChanged` (immediately graying out unavailable buttons and showing `Fallback` status in Settings).
   - A Windows single-instance named mutex (`Local\NexaVR.Notifications.Daemon.SingleInstance`) prevents duplicate daemon instances from colliding on the SteamVR overlay key.
 - **SteamVR Overlay & Dashboard Settings (`src/vr/steamvr.rs` & `src/ui/dashboard.rs`):**
   - Connects via `EVRApplicationType_VRApplication_Overlay` (`openvr_sys`) with zero application-owned GPU device.

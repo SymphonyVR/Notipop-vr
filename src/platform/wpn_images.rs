@@ -63,7 +63,13 @@ pub struct ExtractedToastImage {
 #[cfg(target_os = "windows")]
 pub fn extract_custom_notification_image(notification_id: u32) -> Option<ExtractedToastImage> {
     let xml = query_toast_xml_by_id(notification_id)?;
-    let candidates = parse_toast_image_candidates(&xml);
+    extract_custom_image_from_xml(&xml)
+}
+
+/// Extract the highest-priority valid local `<image>` directly from an already-loaded toast XML
+/// payload (avoids a second `wpndatabase.db` open when the caller already fetched `Payload`).
+pub fn extract_custom_image_from_xml(xml: &str) -> Option<ExtractedToastImage> {
+    let candidates = parse_toast_image_candidates(xml);
     for candidate in candidates {
         let Some(local_path) = resolve_local_image_path(&candidate.src) else {
             continue;
@@ -73,15 +79,249 @@ pub fn extract_custom_notification_image(notification_id: u32) -> Option<Extract
         };
         let key = content_icon_key(&bytes, candidate.circle_crop);
         return Some(ExtractedToastImage {
-            image: NotificationImage {
-                bytes,
-                custom_key: Some(key),
-                circle_crop: candidate.circle_crop,
-            },
+            image: NotificationImage::custom(key, bytes, candidate.circle_crop),
             placement: candidate.placement,
         });
     }
     None
+}
+
+/// Extract `(title, body)` text elements from Windows ToastGeneric XML without an XML crate.
+///
+/// Matches `<text ...>...</text>` elements (case-insensitively), skips XML comments, extracts
+/// `<![CDATA[...]]>` text inside `<text>`, ignores `<text placement="attribution">`, unescapes
+/// XML entities, and maps the first non-empty text node to `title` and subsequent ones to `body`
+/// joined with `'\n'` (matching WinRT `ToastNotification::Visual::GetTextElements`).
+pub fn parse_toast_text(xml: &str) -> (String, String) {
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut title = String::new();
+    let mut body = String::new();
+    let mut scratch = String::new();
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = find_subslice(&bytes[i + 4..], b"-->") {
+                i = i + 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end) = find_subslice(&bytes[i + 9..], b"]]>") {
+                i = i + 9 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        let tag_start = i + 1;
+        if tag_start + 4 <= len
+            && bytes[tag_start..tag_start + 4].eq_ignore_ascii_case(b"text")
+            && (tag_start + 4 == len
+                || matches!(bytes[tag_start + 4], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
+        {
+            let attr_start = tag_start + 4;
+            let Some(tag_end) = find_tag_end(bytes, attr_start) else {
+                break;
+            };
+            let attr_slice = &xml[attr_start..tag_end];
+            // Skip self-closing `<text .../>`.
+            if attr_slice.trim_end().ends_with('/') {
+                i = tag_end + 1;
+                continue;
+            }
+            let skip_attribution = is_attribution_text_attrs(attr_slice);
+            let content_start = tag_end + 1;
+            let Some((content_end, after_close)) = find_closing_text_tag(bytes, content_start) else {
+                break;
+            };
+            if !skip_attribution {
+                let raw_slice = &xml[content_start..content_end];
+                let trimmed = if !raw_slice.contains('<') && !raw_slice.contains('&') {
+                    raw_slice.trim()
+                } else {
+                    scratch.clear();
+                    extract_text_inner_into(raw_slice, &mut scratch);
+                    scratch.trim()
+                };
+                if !trimmed.is_empty() {
+                    if title.is_empty() {
+                        title.push_str(trimmed);
+                    } else {
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        body.push_str(trimmed);
+                    }
+                }
+            }
+            i = after_close;
+            continue;
+        }
+        i += 1;
+    }
+
+    (title, body)
+}
+
+fn is_attribution_text_attrs(attr_slice: &str) -> bool {
+    let bytes = attr_slice.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let name = &attr_slice[name_start..i];
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != q {
+                i += 1;
+            }
+            let slice = &attr_slice[val_start..i];
+            if i < len {
+                i += 1;
+            }
+            slice
+        } else {
+            let val_start = i;
+            while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+                i += 1;
+            }
+            &attr_slice[val_start..i]
+        };
+        if name.eq_ignore_ascii_case("placement") && val.trim().eq_ignore_ascii_case("attribution") {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_closing_text_tag(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                if let Some(end) = find_subslice(&bytes[i + 9..], b"]]>") {
+                    i = i + 9 + end + 3;
+                    continue;
+                }
+                return None;
+            }
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(end) = find_subslice(&bytes[i + 4..], b"-->") {
+                    i = i + 4 + end + 3;
+                    continue;
+                }
+                return None;
+            }
+            if i + 6 <= len && bytes[i + 1] == b'/' && bytes[i + 2..i + 6].eq_ignore_ascii_case(b"text") {
+                let mut close_end = i + 6;
+                while close_end < len && matches!(bytes[close_end], b' ' | b'\t' | b'\r' | b'\n') {
+                    close_end += 1;
+                }
+                if close_end < len && bytes[close_end] == b'>' {
+                    return Some((i, close_end + 1));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_text_inner_into(raw: &str, out: &mut String) {
+    if !raw.contains('<') {
+        unescape_xml_entities_into(raw, out);
+        return;
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                if let Some(end) = find_subslice(&bytes[i + 9..], b"]]>") {
+                    out.push_str(&raw[i + 9..i + 9 + end]);
+                    i = i + 9 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(end) = find_subslice(&bytes[i + 4..], b"-->") {
+                    i = i + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if let Some(gt) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                i = i + 1 + gt + 1;
+                continue;
+            }
+            break;
+        }
+        let next_lt = bytes[i..].iter().position(|&b| b == b'<').unwrap_or(len - i);
+        unescape_xml_entities_into(&raw[i..i + next_lt], out);
+        i += next_lt;
+    }
+}
+
+/// One live toast row read from Windows' `wpndatabase.db` (strictly read-only).
+///
+/// Privacy invariant: [`std::fmt::Debug`] redacts `payload_xml` to its byte count so logs can
+/// never accidentally print notification titles or message bodies.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub struct WpnToastRow {
+    pub id: u32,
+    pub arrival_time_100ns: i64,
+    pub app_id: String,
+    pub display_name: Option<String>,
+    pub payload_xml: String,
+}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for WpnToastRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WpnToastRow")
+            .field("id", &self.id)
+            .field("arrival_time_100ns", &self.arrival_time_100ns)
+            .field("app_id", &self.app_id)
+            .field("has_display_name", &self.display_name.is_some())
+            .field("payload_bytes", &self.payload_xml.len())
+            .finish()
+    }
 }
 
 /// Build a stable, privacy-safe content-addressed cache key (`"img:<fnv64_hex>"` or
@@ -270,10 +510,16 @@ fn parse_image_tag_attrs(attr_slice: &str) -> Option<ToastImageCandidate> {
 }
 
 fn unescape_xml_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_owned();
-    }
     let mut out = String::with_capacity(input.len());
+    unescape_xml_entities_into(input, &mut out);
+    out
+}
+
+fn unescape_xml_entities_into(input: &str, out: &mut String) {
+    if !input.contains('&') {
+        out.push_str(input);
+        return;
+    }
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
@@ -306,7 +552,6 @@ fn unescape_xml_entities(input: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
 }
 
 /// Strictly resolve a Windows toast image `src` attribute to a local drive file path.
@@ -420,7 +665,8 @@ pub fn read_local_image_bytes(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "windows")]
 mod sqlite_ffi {
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::OnceLock;
@@ -430,6 +676,7 @@ mod sqlite_ffi {
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const SQLITE_OK: c_int = 0;
     const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
     const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
     const SQLITE_OPEN_NOMUTEX: c_int = 0x0000_8000;
 
@@ -456,6 +703,7 @@ mod sqlite_ffi {
     ) -> c_int;
     type FnBindInt64 = unsafe extern "system" fn(*mut c_void, c_int, i64) -> c_int;
     type FnStep = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type FnColumnInt64 = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
     type FnColumnBlob = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
     type FnColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
     type FnFinalize = unsafe extern "system" fn(*mut c_void) -> c_int;
@@ -470,6 +718,7 @@ mod sqlite_ffi {
         prepare_v2: FnPrepareV2,
         bind_int64: FnBindInt64,
         step: FnStep,
+        column_int64: FnColumnInt64,
         column_blob: FnColumnBlob,
         column_bytes: FnColumnBytes,
         finalize: FnFinalize,
@@ -513,6 +762,7 @@ mod sqlite_ffi {
                         prepare_v2: load_sym(module, b"sqlite3_prepare_v2\0")?,
                         bind_int64: load_sym(module, b"sqlite3_bind_int64\0")?,
                         step: load_sym(module, b"sqlite3_step\0")?,
+                        column_int64: load_sym(module, b"sqlite3_column_int64\0")?,
                         column_blob: load_sym(module, b"sqlite3_column_blob\0")?,
                         column_bytes: load_sym(module, b"sqlite3_column_bytes\0")?,
                         finalize: load_sym(module, b"sqlite3_finalize\0")?,
@@ -554,25 +804,35 @@ mod sqlite_ffi {
         }
     }
 
-    fn wpndatabase_path() -> Option<PathBuf> {
+    pub fn wpndatabase_dir() -> Option<PathBuf> {
         let local_app_data = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-        let path = PathBuf::from(local_app_data)
+        let dir = PathBuf::from(local_app_data)
             .join("Microsoft")
             .join("Windows")
-            .join("Notifications")
-            .join("wpndatabase.db");
+            .join("Notifications");
+        dir.is_dir().then_some(dir)
+    }
+
+    pub fn wpndatabase_path() -> Option<PathBuf> {
+        let path = wpndatabase_dir()?.join("wpndatabase.db");
         path.is_file().then_some(path)
     }
 
-    /// Query the raw toast XML payload for `notification_id` from Windows `wpndatabase.db`.
-    /// Opens read-only and closes immediately so WAL checkpointing is never obstructed.
-    pub fn query_toast_xml_by_id(notification_id: u32) -> Option<String> {
-        let api = winsqlite_api()?;
+    pub fn wpndatabase_path_cstr() -> Option<CString> {
         let db_path = wpndatabase_path()?;
-        let path_cstr = CString::new(db_path.to_str()?).ok()?;
+        CString::new(db_path.to_str()?).ok()
+    }
 
+    /// Cheap live availability probe for the portable `wpndatabase.db` watcher
+    /// (`System32\winsqlite3.dll` cached in `OnceLock` + `wpndatabase.db` present on disk).
+    pub fn is_wpndb_available() -> bool {
+        winsqlite_api().is_some() && wpndatabase_path().is_some()
+    }
+
+    fn open_wpndb_readonly_cstr(path_cstr: &CStr, busy_ms: c_int) -> Option<SqliteDbGuard> {
+        let api = winsqlite_api()?;
         let mut db: *mut c_void = ptr::null_mut();
-        // SAFETY: Valid UTF-8 CString path, read-only open flags, output pointer valid.
+        // SAFETY: Valid UTF-8 CStr path, read-only open flags, output pointer valid.
         let rc = unsafe {
             (api.open_v2)(
                 path_cstr.as_ptr(),
@@ -586,18 +846,181 @@ mod sqlite_ffi {
         if rc != SQLITE_OK || db_guard.db.is_null() {
             return None;
         }
-
         // SAFETY: Valid open SQLite connection handle.
         unsafe {
-            (api.busy_timeout)(db_guard.db, 50);
+            (api.busy_timeout)(db_guard.db, busy_ms);
         }
+        Some(db_guard)
+    }
+
+    fn open_wpndb_readonly(busy_ms: c_int) -> Option<SqliteDbGuard> {
+        let path_cstr = wpndatabase_path_cstr()?;
+        open_wpndb_readonly_cstr(&path_cstr, busy_ms)
+    }
+
+    fn read_bounded_utf8_col(stmt: &SqliteStmtGuard, col: c_int, max_bytes: usize) -> Option<String> {
+        // Call `column_blob` BEFORE `column_bytes` per SQLite API guidance so pointer and byte count
+        // stay strictly paired even if SQLite converts internal representations.
+        // SAFETY: Caller invokes only when `sqlite3_step` returned `SQLITE_ROW`.
+        let ptr = unsafe { (stmt.api.column_blob)(stmt.stmt, col) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Valid row after `column_blob`.
+        let byte_len = unsafe { (stmt.api.column_bytes)(stmt.stmt, col) };
+        if byte_len <= 0 || (byte_len as usize) > max_bytes {
+            return None;
+        }
+        // SAFETY: `ptr` points to `byte_len` readable bytes owned by SQLite for this row.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len as usize) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Short-lived read-only SQLite session over `wpndatabase.db`.
+    ///
+    /// Allows executing multiple queries in one wakeup on a single `sqlite3*` handle, then closes
+    /// immediately on `Drop` so `WpnUserService` WAL checkpoints are never blocked.
+    pub struct WpnDbSession {
+        db: SqliteDbGuard,
+    }
+
+    /// Summary returned by streaming SQLite toast queries so callers can advance watermarks
+    /// past oversized/skipped rows without ever spinning on a non-advancing batch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StreamBatchSummary {
+        pub rows_scanned: usize,
+        pub max_id_seen: u32,
+    }
+
+    impl WpnDbSession {
+        pub fn open(busy_ms: c_int) -> Option<Self> {
+            Some(Self {
+                db: open_wpndb_readonly(busy_ms)?,
+            })
+        }
+
+        pub fn open_cached(path_cstr: &CStr, busy_ms: c_int) -> Option<Self> {
+            Some(Self {
+                db: open_wpndb_readonly_cstr(path_cstr, busy_ms)?,
+            })
+        }
+
+        /// Query the current maximum live toast `Id` (or `0` when no live toasts exist).
+        pub fn query_max_toast_id(&self) -> Option<u32> {
+            const SQL: &[u8] =
+                b"SELECT COALESCE(MAX(Id), 0) FROM Notification WHERE Type = 'toast'\0";
+            let mut stmt: *mut c_void = ptr::null_mut();
+            let prep_rc = unsafe {
+                (self.db.api.prepare_v2)(
+                    self.db.db,
+                    SQL.as_ptr().cast::<c_char>(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                )
+            };
+            let stmt_guard = SqliteStmtGuard {
+                api: self.db.api,
+                stmt,
+            };
+            if prep_rc != SQLITE_OK || stmt_guard.stmt.is_null() {
+                return None;
+            }
+            if unsafe { (stmt_guard.api.step)(stmt_guard.stmt) } != SQLITE_ROW {
+                return None;
+            }
+            let max_id = unsafe { (stmt_guard.api.column_int64)(stmt_guard.stmt, 0) };
+            u32::try_from(max_id.max(0)).ok()
+        }
+
+        /// Populate `out` with all live toast `Id`s (up to 1024). Returns `true` ONLY when
+        /// SQLite finished cleanly with `SQLITE_DONE` (preventing false removals on lock/error).
+        pub fn query_live_toast_ids_into(&self, out: &mut HashSet<u32>) -> bool {
+            out.clear();
+            const SQL: &[u8] =
+                b"SELECT Id FROM Notification WHERE Type = 'toast' ORDER BY Id DESC LIMIT 1024\0";
+            let mut stmt: *mut c_void = ptr::null_mut();
+            let prep_rc = unsafe {
+                (self.db.api.prepare_v2)(
+                    self.db.db,
+                    SQL.as_ptr().cast::<c_char>(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                )
+            };
+            let stmt_guard = SqliteStmtGuard {
+                api: self.db.api,
+                stmt,
+            };
+            if prep_rc != SQLITE_OK || stmt_guard.stmt.is_null() {
+                return false;
+            }
+            loop {
+                let rc = unsafe { (stmt_guard.api.step)(stmt_guard.stmt) };
+                if rc == SQLITE_ROW {
+                    let raw = unsafe { (stmt_guard.api.column_int64)(stmt_guard.stmt, 0) };
+                    if let Ok(id) = u32::try_from(raw) {
+                        out.insert(id);
+                    }
+                } else {
+                    return rc == SQLITE_DONE;
+                }
+            }
+        }
+
+        /// Stream newly arrived live toasts (`Id > after_id`, ascending) one row at a time so at
+        /// most ONE `payload_xml` (`<= 256 KiB`) is resident in memory at once.
+        ///
+        /// Returns `Some(StreamBatchSummary)` on `SQLITE_DONE` (or if `on_row` returned `false`
+        /// to stop early), and `None` on SQLite lock/error. `max_id_seen` advances even past rows
+        /// whose `Payload` exceeded `MAX_TOAST_XML_BYTES` so oversized rows never stall newer toasts.
+        pub fn for_each_new_toast_since(
+            &self,
+            after_id: u32,
+            limit: usize,
+            on_row: impl FnMut(super::WpnToastRow) -> bool,
+        ) -> Option<StreamBatchSummary> {
+            const SQL: &[u8] = b"\
+SELECT n.Id, n.ArrivalTime, COALESCE(h.PrimaryId, ''), \
+(SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'DisplayName' LIMIT 1), \
+n.Payload \
+FROM Notification n \
+LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+WHERE n.Type = 'toast' AND n.Id > ?1 AND n.Payload IS NOT NULL \
+ORDER BY n.Id ASC LIMIT ?2\0";
+            stream_toast_rows(&self.db, SQL, Some(i64::from(after_id)), limit.clamp(1, 128) as i64, on_row)
+        }
+
+        /// Stream up to `limit` most recent live toasts (newest first) one row at a time.
+        pub fn for_each_recent_toast(
+            &self,
+            limit: usize,
+            on_row: impl FnMut(super::WpnToastRow) -> bool,
+        ) -> Option<StreamBatchSummary> {
+            const SQL: &[u8] = b"\
+SELECT n.Id, n.ArrivalTime, COALESCE(h.PrimaryId, ''), \
+(SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'DisplayName' LIMIT 1), \
+n.Payload \
+FROM Notification n \
+LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+WHERE n.Type = 'toast' AND n.Payload IS NOT NULL \
+ORDER BY n.Id DESC LIMIT ?1\0";
+            stream_toast_rows(&self.db, SQL, None, limit.clamp(1, 128) as i64, on_row)
+        }
+    }
+
+    /// Query the raw toast XML payload for `notification_id` from Windows `wpndatabase.db`.
+    /// Opens read-only and closes immediately so WAL checkpointing is never obstructed.
+    pub fn query_toast_xml_by_id(notification_id: u32) -> Option<String> {
+        let db_guard = open_wpndb_readonly(50)?;
 
         const SQL: &[u8] =
             b"SELECT Payload FROM Notification WHERE Id = ?1 AND Payload IS NOT NULL ORDER BY ArrivalTime DESC LIMIT 1\0";
         let mut stmt: *mut c_void = ptr::null_mut();
         // SAFETY: `SQL` is NUL-terminated UTF-8, `stmt` receives the prepared statement.
         let prep_rc = unsafe {
-            (api.prepare_v2)(
+            (db_guard.api.prepare_v2)(
                 db_guard.db,
                 SQL.as_ptr().cast::<c_char>(),
                 -1,
@@ -605,40 +1028,119 @@ mod sqlite_ffi {
                 ptr::null_mut(),
             )
         };
-        let stmt_guard = SqliteStmtGuard { api, stmt };
+        let stmt_guard = SqliteStmtGuard {
+            api: db_guard.api,
+            stmt,
+        };
         if prep_rc != SQLITE_OK || stmt_guard.stmt.is_null() {
             return None;
         }
 
         // SAFETY: Valid prepared statement; parameter index 1 matches `?1`.
-        let bind_rc = unsafe { (api.bind_int64)(stmt_guard.stmt, 1, i64::from(notification_id)) };
+        let bind_rc =
+            unsafe { (stmt_guard.api.bind_int64)(stmt_guard.stmt, 1, i64::from(notification_id)) };
         if bind_rc != SQLITE_OK {
             return None;
         }
 
         // SAFETY: Valid prepared statement bound with parameter 1.
-        if unsafe { (api.step)(stmt_guard.stmt) } != SQLITE_ROW {
+        if unsafe { (stmt_guard.api.step)(stmt_guard.stmt) } != SQLITE_ROW {
             return None;
         }
 
-        // SAFETY: `sqlite3_step` returned `SQLITE_ROW`; column 0 is `Payload`.
-        let byte_len = unsafe { (api.column_bytes)(stmt_guard.stmt, 0) };
-        if byte_len <= 0 || (byte_len as usize) > MAX_TOAST_XML_BYTES {
+        read_bounded_utf8_col(&stmt_guard, 0, MAX_TOAST_XML_BYTES)
+    }
+
+    /// Query the current maximum live toast `Id` (or `0` when no live toasts exist).
+    pub fn query_max_toast_id() -> Option<u32> {
+        WpnDbSession::open(100)?.query_max_toast_id()
+    }
+
+    fn stream_toast_rows(
+        db_guard: &SqliteDbGuard,
+        sql: &'static [u8],
+        after_id: Option<i64>,
+        limit: i64,
+        mut on_row: impl FnMut(super::WpnToastRow) -> bool,
+    ) -> Option<StreamBatchSummary> {
+        let mut stmt: *mut c_void = ptr::null_mut();
+        let prep_rc = unsafe {
+            (db_guard.api.prepare_v2)(
+                db_guard.db,
+                sql.as_ptr().cast::<c_char>(),
+                -1,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        let stmt_guard = SqliteStmtGuard {
+            api: db_guard.api,
+            stmt,
+        };
+        if prep_rc != SQLITE_OK || stmt_guard.stmt.is_null() {
             return None;
         }
-        // SAFETY: `column_blob` pointer remains valid until `sqlite3_finalize` (drop of `stmt_guard`).
-        let blob_ptr = unsafe { (api.column_blob)(stmt_guard.stmt, 0) };
-        if blob_ptr.is_null() {
+
+        if let Some(after) = after_id {
+            if unsafe { (stmt_guard.api.bind_int64)(stmt_guard.stmt, 1, after) } != SQLITE_OK {
+                return None;
+            }
+            if unsafe { (stmt_guard.api.bind_int64)(stmt_guard.stmt, 2, limit) } != SQLITE_OK {
+                return None;
+            }
+        } else if unsafe { (stmt_guard.api.bind_int64)(stmt_guard.stmt, 1, limit) } != SQLITE_OK {
             return None;
         }
-        // SAFETY: `blob_ptr` points to `byte_len` readable bytes owned by SQLite for this row.
-        let bytes = unsafe { std::slice::from_raw_parts(blob_ptr, byte_len as usize) };
-        Some(String::from_utf8_lossy(bytes).into_owned())
+
+        let mut rows_scanned = 0usize;
+        let mut max_id_seen = 0u32;
+        loop {
+            let rc = unsafe { (stmt_guard.api.step)(stmt_guard.stmt) };
+            if rc == SQLITE_ROW {
+                rows_scanned += 1;
+                let raw_id = unsafe { (stmt_guard.api.column_int64)(stmt_guard.stmt, 0) };
+                let Ok(id) = u32::try_from(raw_id) else {
+                    continue;
+                };
+                if id > max_id_seen {
+                    max_id_seen = id;
+                }
+                let arrival_time_100ns = unsafe { (stmt_guard.api.column_int64)(stmt_guard.stmt, 1) };
+                let app_id = read_bounded_utf8_col(&stmt_guard, 2, 512).unwrap_or_default();
+                let display_name = read_bounded_utf8_col(&stmt_guard, 3, 256);
+                let Some(payload_xml) = read_bounded_utf8_col(&stmt_guard, 4, MAX_TOAST_XML_BYTES)
+                else {
+                    continue;
+                };
+                if !on_row(super::WpnToastRow {
+                    id,
+                    arrival_time_100ns,
+                    app_id,
+                    display_name,
+                    payload_xml,
+                }) {
+                    return Some(StreamBatchSummary {
+                        rows_scanned,
+                        max_id_seen,
+                    });
+                }
+            } else if rc == SQLITE_DONE {
+                return Some(StreamBatchSummary {
+                    rows_scanned,
+                    max_id_seen,
+                });
+            } else {
+                return None;
+            }
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
-use sqlite_ffi::query_toast_xml_by_id;
+pub use sqlite_ffi::{
+    StreamBatchSummary, WpnDbSession, is_wpndb_available, query_max_toast_id,
+    query_toast_xml_by_id, wpndatabase_dir, wpndatabase_path, wpndatabase_path_cstr,
+};
 
 #[cfg(test)]
 mod tests {
@@ -720,5 +1222,51 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.starts_with("img:"));
         assert!(a_circle.ends_with(":c"));
+    }
+
+    #[test]
+    fn parses_toast_text_with_entities_cdata_comments_and_skips_attribution() {
+        let xml = r#"
+            <toast>
+              <!-- <text>Ignored Comment</text> -->
+              <visual>
+                <binding template="ToastGeneric">
+                  <text id="1">Alex &amp; Sam</text>
+                  <text><![CDATA[Are you joining <VR> tonight?]]></text>
+                  <text>Room opens in 5m.</text>
+                  <text placement="attribution">via Discord</text>
+                  <text/>
+                </binding>
+              </visual>
+            </toast>
+        "#;
+
+        let (title, body) = parse_toast_text(xml);
+        assert_eq!(title, "Alex & Sam");
+        assert_eq!(body, "Are you joining <VR> tonight?\nRoom opens in 5m.");
+
+        // Malformed / unclosed tags & multibyte UTF-8 must terminate cleanly without panic.
+        assert_eq!(parse_toast_text("<toast><text>日本語🎉"), ("".into(), "".into()));
+        assert_eq!(
+            parse_toast_text("<toast><text>Valid 日本語</text><text>Unclosed"),
+            ("Valid 日本語".into(), "".into())
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wpn_toast_row_debug_redacts_payload_xml() {
+        let row = WpnToastRow {
+            id: 77,
+            arrival_time_100ns: 123,
+            app_id: "com.discord".into(),
+            display_name: Some("Discord".into()),
+            payload_xml: "<toast><text>SuperSecretTitle</text><text>PrivateBody</text></toast>"
+                .into(),
+        };
+        let dbg = format!("{row:?}");
+        assert!(!dbg.contains("SuperSecretTitle"));
+        assert!(!dbg.contains("PrivateBody"));
+        assert!(dbg.contains("payload_bytes"));
     }
 }

@@ -21,10 +21,12 @@ use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{HSTRING, PWSTR};
 
+use crate::config::ListenerBackendMode;
 use crate::notification::{AppIcon, Notification, NotificationId, PermissionState, sanitize_single_line};
 use crate::platform::{
+    ActiveListenerBackend, BackendStatus, ListenerBackendPreference, ListenerCommand,
     LogoProbeEntry, NotificationImage, PlatformError, PlatformEvent, PlatformProbeReport,
-    wpn_images,
+    wpn_images, wpn_listener,
 };
 
 /// Windows `DateTime.UniversalTime` epoch offset between 1601-01-01 and 1970-01-01 in 100ns ticks.
@@ -33,6 +35,54 @@ const SPARSE_PACKAGE_NAME: &str = "NexaVR.Notifications";
 const SPARSE_PACKAGE_PUBLISHER: &str = "CN=NexaVRDev";
 const EMBEDDED_APPX_MANIFEST: &str =
     include_str!("../../packaging/windows/AppxManifest.xml");
+
+/// Check whether Windows Developer Mode is currently enabled via the standard registry toggle
+/// (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock\AllowDevelopmentWithoutDevLicense`).
+///
+/// Read-only, zero side effects, and requires zero admin elevation.
+pub fn is_developer_mode_enabled() -> bool {
+    // Win64 predefined HKEY values are sign-extended 32-bit values (`((HKEY)(ULONG_PTR)((LONG)0x80000002))`).
+    const HKEY_LOCAL_MACHINE: *mut std::ffi::c_void =
+        (0x8000_0002u32 as i32 as isize) as *mut std::ffi::c_void;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut std::ffi::c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> =
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\0"
+            .encode_utf16()
+            .collect();
+    let value_name: Vec<u16> = "AllowDevelopmentWithoutDevLicense\0"
+        .encode_utf16()
+        .collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Valid NUL-terminated UTF-16 registry strings and properly sized `u32` output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast::<std::ffi::c_void>(),
+            &mut size,
+        )
+    };
+    status == ERROR_SUCCESS && data != 0
+}
 
 /// Query whether the running process currently holds Windows Package Identity
 /// (via MSIX or sparse MSIX external-location registration).
@@ -82,7 +132,7 @@ pub fn register_sparse_identity_for_current_exe() -> Result<PathBuf, PlatformErr
 
     // Patch Executable="..." if the binary was renamed while keeping Name/Publisher synced
     // with the embedded Win32 `.exe.manifest`.
-    const EXEC_PLACEHOLDER: &str = "Executable=\"vr-notifications.exe\"";
+    const EXEC_PLACEHOLDER: &str = "Executable=\"notipop-vr.exe\"";
     if !EMBEDDED_APPX_MANIFEST.contains(EXEC_PLACEHOLDER) {
         return Err(PlatformError::Os(
             "embedded AppxManifest.xml is missing Executable placeholder".into(),
@@ -297,12 +347,31 @@ fn path_to_file_uri(path: &Path) -> Result<Uri, PlatformError> {
     Uri::CreateUri(&HSTRING::from(uri)).map_err(win_err)
 }
 
-/// Phase 0 diagnostic probe: verify Package Identity, request notification access,
-/// and enumerate active Windows toast notifications without starting a VR session.
-pub fn probe_windows_notifications() -> Result<PlatformProbeReport, PlatformError> {
+/// Probe Windows notification access using the selected backend (`Auto` uses WinRT when
+/// Package Identity is active and Developer Mode is enabled for our sparse package, and falls
+/// back seamlessly to portable `wpndatabase.db`).
+pub fn probe_windows_notifications(
+    preference: ListenerBackendPreference,
+) -> Result<PlatformProbeReport, PlatformError> {
+    let dev_mode = is_developer_mode_enabled();
     let package_full_name = current_package_full_name();
-    if package_full_name.is_none() {
-        return Err(PlatformError::MissingPackageIdentity);
+    let is_dev_sparse = package_full_name
+        .as_deref()
+        .is_some_and(is_dev_sparse_package_name);
+
+    match preference {
+        ListenerBackendPreference::WpnDb => {
+            return wpn_listener::probe_wpndb_notifications(dev_mode, package_full_name);
+        }
+        ListenerBackendPreference::Auto
+            if package_full_name.is_none() || (is_dev_sparse && !dev_mode) =>
+        {
+            return wpn_listener::probe_wpndb_notifications(dev_mode, package_full_name);
+        }
+        ListenerBackendPreference::WinRt if package_full_name.is_none() => {
+            return Err(PlatformError::MissingPackageIdentity);
+        }
+        _ => {}
     }
 
     let _com = ComApartmentGuard::init_mta()?;
@@ -370,6 +439,8 @@ pub fn probe_windows_notifications() -> Result<PlatformProbeReport, PlatformErro
     };
 
     Ok(PlatformProbeReport {
+        backend: ActiveListenerBackend::WinRt,
+        developer_mode_enabled: dev_mode,
         package_full_name,
         access_status: status,
         active_toast_count,
@@ -414,12 +485,496 @@ fn probe_display_logo(display_info: &windows::ApplicationModel::AppDisplayInfo) 
     format!("content_type={content_type}, bytes={}, magic=[{magic}], {decode}", bytes.len())
 }
 
+fn is_dev_sparse_package_name(pkg_full_name: &str) -> bool {
+    pkg_full_name.starts_with(SPARSE_PACKAGE_NAME)
+        && pkg_full_name
+            .as_bytes()
+            .get(SPARSE_PACKAGE_NAME.len())
+            .copied()
+            == Some(b'_')
+}
+
+/// Static concrete active backend handle owned by the listener supervisor (AOT Rule 10: zero `dyn`).
+enum ActiveListenerHandle {
+    WinRt(WinRtNotificationListener),
+    WpnDb {
+        _listener: wpn_listener::WpnDbNotificationListener,
+    },
+}
+
+impl ActiveListenerHandle {
+    fn kind(&self) -> ActiveListenerBackend {
+        match self {
+            Self::WinRt(_) => ActiveListenerBackend::WinRt,
+            Self::WpnDb { .. } => ActiveListenerBackend::WpnDb,
+        }
+    }
+}
+
+/// Event-driven Windows notification listener supervisor supporting live switching and automatic
+/// fallback between official WinRT `UserNotificationListener` (when Package Identity / Developer
+/// Mode / OS Notification Access are active) and the zero-Developer-Mode portable `wpndatabase.db`
+/// watcher.
+///
+/// Periodically (every 5 s, 0% idle CPU) and on [`ListenerCommand`] wakeups, re-evaluates live
+/// availability (detecting runtime Developer Mode or WinRT Notification Access revocation/recovery)
+/// and emits [`PlatformEvent::BackendStatusChanged`] to keep the SteamVR Dashboard UI in sync.
+pub struct WindowsNotificationListener {
+    cmd_tx: mpsc::Sender<ListenerCommand>,
+    initial_status: BackendStatus,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WindowsNotificationListener {
+    /// Start the supervised Windows notification listener according to `preference`.
+    ///
+    /// - When `strict_preference` is `true` (explicit CLI `--listener-backend winrt|wpndb`),
+    ///   startup returns an error if the requested backend cannot be started.
+    /// - When `strict_preference` is `false` (default `Auto` or persisted config preference),
+    ///   startup automatically falls back to the other available backend if the preferred one is
+    ///   unavailable (e.g., Developer Mode disabled since last run), failing only if both fail.
+    pub fn start_with_preference(
+        event_tx: mpsc::SyncSender<PlatformEvent>,
+        cached_icon_apps: Arc<Mutex<HashSet<String>>>,
+        forward_existing_on_startup: bool,
+        preference: ListenerBackendPreference,
+        strict_preference: bool,
+    ) -> Result<Self, PlatformError> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ListenerCommand>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<BackendStatus, PlatformError>>();
+        let supervisor_tx = cmd_tx.clone();
+
+        let worker = thread::Builder::new()
+            .name("win-notif-supervisor".into())
+            .spawn(move || {
+                run_supervisor_thread(
+                    event_tx,
+                    cached_icon_apps,
+                    forward_existing_on_startup,
+                    preference,
+                    strict_preference,
+                    supervisor_tx,
+                    cmd_rx,
+                    ready_tx,
+                );
+            })
+            .map_err(|e| {
+                PlatformError::Os(format!("failed to spawn listener supervisor thread: {e}"))
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(initial_status)) => Ok(Self {
+                cmd_tx,
+                initial_status,
+                worker: Some(worker),
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(PlatformError::Os(
+                    "Windows listener supervisor exited before initialization completed".into(),
+                ))
+            }
+        }
+    }
+
+    /// Backwards-compatible default entrypoint (`ListenerBackendPreference::Auto`, non-strict).
+    pub fn start(
+        event_tx: mpsc::SyncSender<PlatformEvent>,
+        cached_icon_apps: Arc<Mutex<HashSet<String>>>,
+        forward_existing_on_startup: bool,
+    ) -> Result<Self, PlatformError> {
+        Self::start_with_preference(
+            event_tx,
+            cached_icon_apps,
+            forward_existing_on_startup,
+            ListenerBackendPreference::Auto,
+            false,
+        )
+    }
+
+    pub fn initial_status(&self) -> BackendStatus {
+        self.initial_status
+    }
+
+    pub fn active_backend(&self) -> ActiveListenerBackend {
+        self.initial_status
+            .active
+            .unwrap_or(ActiveListenerBackend::WpnDb)
+    }
+
+    /// Clone a handle for sending live [`ListenerCommand`] updates (e.g. from Dashboard Settings).
+    pub fn command_sender(&self) -> mpsc::Sender<ListenerCommand> {
+        self.cmd_tx.clone()
+    }
+
+    /// Trigger a manual availability check & state reconciliation.
+    pub fn request_reconcile(&self) {
+        let _ = self.cmd_tx.send(ListenerCommand::Reconcile);
+    }
+}
+
+impl Drop for WindowsNotificationListener {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(ListenerCommand::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn probe_winrt_available_noninteractive(
+    has_pkg_id: bool,
+    is_dev_sparse: bool,
+    winrt_probe: &mut Option<UserNotificationListener>,
+    allow_unknown: bool,
+) -> bool {
+    if !has_pkg_id || (is_dev_sparse && !is_developer_mode_enabled()) {
+        return false;
+    }
+    if winrt_probe.is_none() {
+        *winrt_probe = UserNotificationListener::Current().ok();
+    }
+    let Some(listener) = winrt_probe.as_ref() else {
+        return false;
+    };
+    let Ok(raw) = listener.GetAccessStatus() else {
+        return false;
+    };
+    match map_access_status(raw) {
+        PermissionState::Allowed => true,
+        PermissionState::Unknown => allow_unknown,
+        PermissionState::Denied | PermissionState::Unsupported => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supervisor_thread(
+    event_tx: mpsc::SyncSender<PlatformEvent>,
+    cached_icon_apps: Arc<Mutex<HashSet<String>>>,
+    forward_existing_on_startup: bool,
+    initial_mode: ListenerBackendMode,
+    strict_preference: bool,
+    supervisor_tx: mpsc::Sender<ListenerCommand>,
+    cmd_rx: mpsc::Receiver<ListenerCommand>,
+    ready_tx: mpsc::Sender<Result<BackendStatus, PlatformError>>,
+) {
+    // Hold MTA COM once on the supervisor thread so periodic `GetAccessStatus` checks never churn COM.
+    let _com = ComApartmentGuard::init_mta().ok();
+
+    let pkg_full_name = current_package_full_name();
+    let has_pkg_id = pkg_full_name.is_some();
+    let is_dev_sparse = pkg_full_name
+        .as_deref()
+        .is_some_and(is_dev_sparse_package_name);
+    let mut winrt_probe: Option<UserNotificationListener> = None;
+    let mut winrt_prompt_exhausted = false;
+    let mut requested_mode = initial_mode;
+
+    let start_backend = |target: ActiveListenerBackend,
+                         forward_existing: bool,
+                         event_tx: &mpsc::SyncSender<PlatformEvent>,
+                         cached_icon_apps: &Arc<Mutex<HashSet<String>>>,
+                         supervisor_tx: &mpsc::Sender<ListenerCommand>|
+     -> Result<ActiveListenerHandle, PlatformError> {
+        match target {
+            ActiveListenerBackend::WinRt => WinRtNotificationListener::start_internal(
+                event_tx.clone(),
+                Arc::clone(cached_icon_apps),
+                forward_existing,
+                Some(supervisor_tx.clone()),
+            )
+            .map(ActiveListenerHandle::WinRt),
+            ActiveListenerBackend::WpnDb => wpn_listener::WpnDbNotificationListener::start(
+                event_tx.clone(),
+                Arc::clone(cached_icon_apps),
+                forward_existing,
+            )
+            .map(|_listener| ActiveListenerHandle::WpnDb { _listener }),
+        }
+    };
+
+    // --- Initial startup selection ---
+    let mut winrt_avail =
+        probe_winrt_available_noninteractive(has_pkg_id, is_dev_sparse, &mut winrt_probe, true);
+    let mut wpndb_avail = wpn_images::is_wpndb_available();
+
+    let preferred_first = match requested_mode {
+        ListenerBackendMode::WpnDb => ActiveListenerBackend::WpnDb,
+        ListenerBackendMode::WinRt => ActiveListenerBackend::WinRt,
+        ListenerBackendMode::Auto => {
+            if winrt_avail {
+                ActiveListenerBackend::WinRt
+            } else {
+                ActiveListenerBackend::WpnDb
+            }
+        }
+    };
+
+    let mut active: Option<ActiveListenerHandle> = None;
+    let mut startup_err: Option<PlatformError> = None;
+
+    let can_try_first = match preferred_first {
+        ActiveListenerBackend::WinRt => strict_preference || winrt_avail,
+        ActiveListenerBackend::WpnDb => strict_preference || wpndb_avail,
+    };
+
+    if can_try_first {
+        match start_backend(
+            preferred_first,
+            forward_existing_on_startup,
+            &event_tx,
+            &cached_icon_apps,
+            &supervisor_tx,
+        ) {
+            Ok(h) => {
+                active = Some(h);
+                match preferred_first {
+                    ActiveListenerBackend::WinRt => winrt_avail = true,
+                    ActiveListenerBackend::WpnDb => wpndb_avail = true,
+                }
+            }
+            Err(err) => {
+                match preferred_first {
+                    ActiveListenerBackend::WinRt => {
+                        winrt_avail = false;
+                        winrt_prompt_exhausted = true;
+                    }
+                    ActiveListenerBackend::WpnDb => {
+                        wpndb_avail = false;
+                    }
+                }
+                if strict_preference && requested_mode != ListenerBackendMode::Auto {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+                eprintln!(
+                    "warning: {} unavailable ({err}); trying fallback backend",
+                    preferred_first.as_str()
+                );
+                startup_err = Some(err);
+            }
+        }
+    }
+
+    if active.is_none() {
+        let fallback = match preferred_first {
+            ActiveListenerBackend::WinRt => ActiveListenerBackend::WpnDb,
+            ActiveListenerBackend::WpnDb => ActiveListenerBackend::WinRt,
+        };
+        let can_try_fallback = match fallback {
+            ActiveListenerBackend::WinRt => winrt_avail,
+            ActiveListenerBackend::WpnDb => true,
+        };
+        if can_try_fallback {
+            match start_backend(
+                fallback,
+                forward_existing_on_startup,
+                &event_tx,
+                &cached_icon_apps,
+                &supervisor_tx,
+            ) {
+                Ok(h) => {
+                    active = Some(h);
+                    match fallback {
+                        ActiveListenerBackend::WinRt => winrt_avail = true,
+                        ActiveListenerBackend::WpnDb => wpndb_avail = true,
+                    }
+                }
+                Err(err) => {
+                    match fallback {
+                        ActiveListenerBackend::WinRt => {
+                            winrt_avail = false;
+                            winrt_prompt_exhausted = true;
+                        }
+                        ActiveListenerBackend::WpnDb => wpndb_avail = false,
+                    }
+                    startup_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if active.is_none() {
+        let err = startup_err.unwrap_or(PlatformError::Os(
+            "no Windows notification listener backend is available".into(),
+        ));
+        let _ = ready_tx.send(Err(err));
+        return;
+    }
+
+    let mut current_status = BackendStatus {
+        active: active.as_ref().map(ActiveListenerHandle::kind),
+        winrt_available: winrt_avail,
+        wpndb_available: wpndb_avail,
+    };
+    let mut last_sent_status: Option<BackendStatus> = None;
+    if event_tx
+        .try_send(PlatformEvent::BackendStatusChanged(current_status))
+        .is_ok()
+    {
+        last_sent_status = Some(current_status);
+    }
+    let _ = ready_tx.send(Ok(current_status));
+
+    // --- Event-driven supervision loop (5 s bounded health/revocation check, 0% idle CPU) ---
+    loop {
+        let (reconcile_requested, explicit_mode_switch) =
+            match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(ListenerCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(ListenerCommand::SetBackendMode(mode)) => {
+                    requested_mode = mode;
+                    if mode == ListenerBackendMode::WinRt {
+                        // Allow one fresh WinRT access attempt when the user explicitly selects WinRT.
+                        winrt_prompt_exhausted = false;
+                    }
+                    (false, true)
+                }
+                Ok(ListenerCommand::Reconcile) => (true, false),
+                Err(mpsc::RecvTimeoutError::Timeout) => (false, false),
+            };
+
+        let mut next_winrt_avail = probe_winrt_available_noninteractive(
+            has_pkg_id,
+            is_dev_sparse,
+            &mut winrt_probe,
+            !winrt_prompt_exhausted,
+        );
+        let mut next_wpndb_avail = matches!(active, Some(ActiveListenerHandle::WpnDb { .. }))
+            || wpn_images::is_wpndb_available();
+
+        let probe_status = BackendStatus {
+            active: active.as_ref().map(ActiveListenerHandle::kind),
+            winrt_available: next_winrt_avail,
+            wpndb_available: next_wpndb_avail,
+        };
+        let desired = probe_status.resolve_target(requested_mode);
+
+        if desired != active.as_ref().map(ActiveListenerHandle::kind) {
+            // Stop the previous backend BEFORE starting the replacement so permission events and
+            // notifications stay ordered cleanly with zero duplicate listeners.
+            drop(active.take());
+
+            if let Some(target) = desired {
+                match start_backend(
+                    target,
+                    false,
+                    &event_tx,
+                    &cached_icon_apps,
+                    &supervisor_tx,
+                ) {
+                    Ok(handle) => {
+                        active = Some(handle);
+                        match target {
+                            ActiveListenerBackend::WinRt => next_winrt_avail = true,
+                            ActiveListenerBackend::WpnDb => next_wpndb_avail = true,
+                        }
+                        if explicit_mode_switch {
+                            println!(
+                                "Switched Windows notification listener to [{}].",
+                                target.as_str()
+                            );
+                        } else {
+                            eprintln!(
+                                "info: Windows notification listener switched to [{}].",
+                                target.as_str()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        match target {
+                            ActiveListenerBackend::WinRt => {
+                                next_winrt_avail = false;
+                                winrt_prompt_exhausted = true;
+                            }
+                            ActiveListenerBackend::WpnDb => {
+                                next_wpndb_avail = false;
+                            }
+                        }
+                        eprintln!(
+                            "warning: failed to start {} ({err}); attempting fallback",
+                            target.as_str()
+                        );
+                        let fallback = match target {
+                            ActiveListenerBackend::WinRt => ActiveListenerBackend::WpnDb,
+                            ActiveListenerBackend::WpnDb => ActiveListenerBackend::WinRt,
+                        };
+                        let fallback_ok = match fallback {
+                            ActiveListenerBackend::WinRt => next_winrt_avail,
+                            ActiveListenerBackend::WpnDb => next_wpndb_avail,
+                        };
+                        if fallback_ok {
+                            match start_backend(
+                                fallback,
+                                false,
+                                &event_tx,
+                                &cached_icon_apps,
+                                &supervisor_tx,
+                            ) {
+                                Ok(handle) => {
+                                    active = Some(handle);
+                                    eprintln!(
+                                        "info: Windows notification listener fell back to [{}].",
+                                        fallback.as_str()
+                                    );
+                                }
+                                Err(fb_err) => {
+                                    match fallback {
+                                        ActiveListenerBackend::WinRt => {
+                                            next_winrt_avail = false;
+                                            winrt_prompt_exhausted = true;
+                                        }
+                                        ActiveListenerBackend::WpnDb => {
+                                            next_wpndb_avail = false;
+                                        }
+                                    }
+                                    eprintln!(
+                                        "warning: fallback {} also unavailable ({fb_err})",
+                                        fallback.as_str()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If both backends are currently unavailable, inform the filter so stale notifications clear.
+            if active.is_none() {
+                let _ = event_tx.try_send(PlatformEvent::PermissionChanged(PermissionState::Denied));
+            }
+        } else if reconcile_requested
+            && let Some(ActiveListenerHandle::WinRt(ref winrt)) = active
+        {
+            winrt.request_reconcile();
+        }
+
+        current_status = BackendStatus {
+            active: active.as_ref().map(ActiveListenerHandle::kind),
+            winrt_available: next_winrt_avail,
+            wpndb_available: next_wpndb_avail,
+        };
+        if last_sent_status != Some(current_status)
+            && event_tx
+                .try_send(PlatformEvent::BackendStatusChanged(current_status))
+                .is_ok()
+        {
+            last_sent_status = Some(current_status);
+        }
+    }
+
+    drop(active);
+}
+
 /// Event-driven Windows WinRT `UserNotificationListener` running on a dedicated MTA thread.
 ///
 /// Uses `COINIT_MULTITHREADED` so blocking waits (`recv_timeout` and WinRT `.join()`) cannot
 /// deadlock an unpumped STA apartment. Subscribes to `NotificationChanged` rather than
 /// continuously polling or enumerating all notifications.
-pub struct WindowsNotificationListener {
+pub struct WinRtNotificationListener {
     shutdown: Arc<AtomicBool>,
     wake_tx: mpsc::Sender<ListenerControl>,
     worker: Option<JoinHandle<()>>,
@@ -430,7 +985,7 @@ enum ListenerControl {
     Shutdown,
 }
 
-impl WindowsNotificationListener {
+impl WinRtNotificationListener {
     /// Start the Windows notification listener and forward events into `event_tx`.
     ///
     /// `cached_icon_apps` is owned/updated by [`crate::app::NotificationApp`] so the listener
@@ -438,11 +993,20 @@ impl WindowsNotificationListener {
     /// `IconCache` (preventing stale skips after DND drops or LRU evictions).
     ///
     /// If `forward_existing_on_startup` is `true`, existing notifications currently in the
-    /// Action Center are also emitted once on startup (useful for Phase 0 live verification).
+    /// Action Center are also emitted once on startup (useful for live verification).
     pub fn start(
         event_tx: mpsc::SyncSender<PlatformEvent>,
         cached_icon_apps: Arc<Mutex<HashSet<String>>>,
         forward_existing_on_startup: bool,
+    ) -> Result<Self, PlatformError> {
+        Self::start_internal(event_tx, cached_icon_apps, forward_existing_on_startup, None)
+    }
+
+    fn start_internal(
+        event_tx: mpsc::SyncSender<PlatformEvent>,
+        cached_icon_apps: Arc<Mutex<HashSet<String>>>,
+        forward_existing_on_startup: bool,
+        supervisor_wake: Option<mpsc::Sender<ListenerCommand>>,
     ) -> Result<Self, PlatformError> {
         if current_package_full_name().is_none() {
             return Err(PlatformError::MissingPackageIdentity);
@@ -463,6 +1027,7 @@ impl WindowsNotificationListener {
                     ready_tx,
                     shutdown_bg,
                     forward_existing_on_startup,
+                    supervisor_wake,
                 );
             })
             .map_err(|e| PlatformError::Os(format!("failed to spawn WinRT listener thread: {e}")))?;
@@ -492,7 +1057,7 @@ impl WindowsNotificationListener {
     }
 }
 
-impl Drop for WindowsNotificationListener {
+impl Drop for WinRtNotificationListener {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.wake_tx.send(ListenerControl::Shutdown);
@@ -550,6 +1115,7 @@ fn run_listener_thread(
     ready_tx: mpsc::Sender<Result<(), PlatformError>>,
     shutdown: Arc<AtomicBool>,
     forward_existing_on_startup: bool,
+    supervisor_wake: Option<mpsc::Sender<ListenerCommand>>,
 ) {
     let _com = match ComApartmentGuard::init_mta() {
         Ok(guard) => guard,
@@ -574,11 +1140,14 @@ fn run_listener_thread(
             return;
         }
     };
-    let _ = event_tx.try_send(PlatformEvent::PermissionChanged(initial_access));
     if initial_access != PermissionState::Allowed {
+        if supervisor_wake.is_none() {
+            let _ = event_tx.try_send(PlatformEvent::PermissionChanged(initial_access));
+        }
         let _ = ready_tx.send(Err(PlatformError::PermissionDenied));
         return;
     }
+    let _ = event_tx.try_send(PlatformEvent::PermissionChanged(initial_access));
 
     // Subscribe to `NotificationChanged` before initial reconciliation so no notification
     // arriving during startup is missed.
@@ -586,6 +1155,7 @@ fn run_listener_thread(
     let cb_tx = event_tx.clone();
     let cb_logos = Arc::clone(&cached_icon_apps);
     let cb_shutdown = Arc::clone(&shutdown);
+    let cb_supervisor = supervisor_wake.clone();
 
     let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(
         move |_sender, args| {
@@ -614,9 +1184,15 @@ fn run_listener_thread(
                         }
                         Err(err) => {
                             if is_access_denied(&err) {
-                                let _ = cb_tx.try_send(PlatformEvent::PermissionChanged(
-                                    PermissionState::Denied,
-                                ));
+                                if let Some(ref sup) = cb_supervisor {
+                                    // Wake supervisor immediately to switch to fallback without
+                                    // spuriously clearing the active queue.
+                                    let _ = sup.send(ListenerCommand::Reconcile);
+                                } else {
+                                    let _ = cb_tx.try_send(PlatformEvent::PermissionChanged(
+                                        PermissionState::Denied,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -663,9 +1239,15 @@ fn run_listener_thread(
                     let mapped = map_access_status(raw_status);
                     if mapped != last_permission {
                         last_permission = mapped;
-                        let _ = event_tx.try_send(PlatformEvent::PermissionChanged(mapped));
-                        if mapped == PermissionState::Allowed {
-                            reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
+                        if mapped != PermissionState::Allowed
+                            && let Some(ref sup) = supervisor_wake
+                        {
+                            let _ = sup.send(ListenerCommand::Reconcile);
+                        } else {
+                            let _ = event_tx.try_send(PlatformEvent::PermissionChanged(mapped));
+                            if mapped == PermissionState::Allowed {
+                                reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
+                            }
                         }
                     }
                 }

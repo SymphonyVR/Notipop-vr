@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use vr_notifications::app::NotificationApp;
 use vr_notifications::config::AppConfig;
 use vr_notifications::notification::{AppIcon, Notification, NotificationId};
-use vr_notifications::platform::PlatformEvent;
+use vr_notifications::platform::{ListenerBackendPreference, PlatformEvent};
 use vr_notifications::ui::{
     DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState,
     EmbeddedNotificationRenderer,
@@ -26,15 +26,24 @@ fn default_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        return dir.join("vr-notifications.ron");
+        let primary = dir.join("notipop-vr.ron");
+        if primary.exists() {
+            return primary;
+        }
+        let legacy = dir.join("vr-notifications.ron");
+        if legacy.exists() {
+            return legacy;
+        }
+        return primary;
     }
-    PathBuf::from("vr-notifications.ron")
+    PathBuf::from("notipop-vr.ron")
 }
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path = default_config_path();
     let mut mode = Mode::Daemon;
+    let mut cli_backend_override: Option<ListenerBackendPreference> = None;
     let mut identity_relaunched = false;
 
     let mut i = 0;
@@ -45,11 +54,27 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("vr-notifications {}", env!("CARGO_PKG_VERSION"));
+                println!("notipop-vr {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--identity-relaunched" => {
                 identity_relaunched = true;
+            }
+            "--listener-backend" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--listener-backend requires auto, winrt, or wpndb".to_owned())?;
+                cli_backend_override = Some(match val.to_ascii_lowercase().as_str() {
+                    "auto" => ListenerBackendPreference::Auto,
+                    "winrt" => ListenerBackendPreference::WinRt,
+                    "wpndb" => ListenerBackendPreference::WpnDb,
+                    other => {
+                        return Err(format!(
+                            "unknown --listener-backend `{other}` (expected auto, winrt, or wpndb)"
+                        ));
+                    }
+                });
             }
             "--unregister-identity" => {
                 mode = Mode::UnregisterIdentity;
@@ -119,36 +144,57 @@ fn run() -> Result<(), String> {
         _ => {}
     }
 
-    let config = AppConfig::load_or_default(&config_path).map_err(|e| e.to_string())?;
+    let mut config = AppConfig::load_or_default(&config_path).map_err(|e| e.to_string())?;
+    let backend_pref = cli_backend_override.unwrap_or(config.behavior.listener_backend);
+    let strict_backend =
+        cli_backend_override.is_some_and(|m| m != ListenerBackendPreference::Auto);
+    if let Some(override_mode) = cli_backend_override {
+        config.behavior.listener_backend = override_mode;
+    }
 
     match mode {
         Mode::WriteDefaultConfig(_) | Mode::UnregisterIdentity => unreachable!(),
         Mode::RenderPreview(path) => run_render_preview(&config, &path),
         Mode::RenderDashboardPreview(path) => run_render_dashboard_preview(&config, &path),
         Mode::ProbeWindows => {
-            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+            if ensure_windows_identity_if_needed(
+                &args,
+                identity_relaunched,
+                backend_pref,
+                strict_backend,
+            )? {
                 return Ok(());
             }
-            run_probe_windows()
+            run_probe_windows(backend_pref)
         }
         Mode::ProbeSteamVr => run_probe_steamvr(&config),
         Mode::SetAutostart(enable) => run_set_autostart(&config, enable),
         Mode::DryRun => {
-            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+            if ensure_windows_identity_if_needed(
+                &args,
+                identity_relaunched,
+                backend_pref,
+                strict_backend,
+            )? {
                 return Ok(());
             }
-            run_daemon_headless(config, config_path)
+            run_daemon_headless(config, config_path, backend_pref, strict_backend)
         }
         Mode::Daemon => {
             #[cfg(target_os = "windows")]
             if is_daemon_already_running() {
-                println!("VR Notification System is already running.");
+                println!("Notipop-VR is already running.");
                 return Ok(());
             }
-            if ensure_windows_identity_or_relaunch(&args, identity_relaunched)? {
+            if ensure_windows_identity_if_needed(
+                &args,
+                identity_relaunched,
+                backend_pref,
+                strict_backend,
+            )? {
                 return Ok(());
             }
-            run_daemon_steamvr(config, config_path)
+            run_daemon_steamvr(config, config_path, backend_pref, strict_backend)
         }
     }
 }
@@ -167,18 +213,19 @@ enum Mode {
 
 fn print_help() {
     println!(
-        "vr-notifications — Lightweight VR notification forwarder (NexaEngine Embedded)\n\
+        "Notipop-VR (notipop-vr) — Lightweight VR notification forwarder (NexaEngine Embedded)\n\
          \n\
          USAGE:\n\
-           vr-notifications [OPTIONS]\n\
+           notipop-vr [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --config <PATH>                  Load/save RON config (default: <exe_dir>/vr-notifications.ron)\n\
+           --config <PATH>                  Load/save RON config (default: <exe_dir>/notipop-vr.ron)\n\
            --write-default-config <PATH>    Write default RON config and exit\n\
+           --listener-backend <MODE>        Windows listener: auto (default), winrt, or wpndb\n\
            --render-preview <OUT.png>       Render sample notification card via NexaEngine CPU\n\
            --render-dashboard-preview <PNG> Render SteamVR dashboard settings panel preview PNG\n\
-           --probe-windows                  Phase 0 probe: verify Windows Package Identity & WinRT listener\n\
-           --probe-steamvr                  Phase 0/3 probe: submit rendered card to SteamVR overlay\n\
+           --probe-windows                  Verify Windows listener backend, access, and icon diagnostics\n\
+           --probe-steamvr                  Connect to SteamVR and submit a sample rendered overlay card\n\
            --dry-run                        Run Windows listener without SteamVR (headless presenter)\n\
            --register-steamvr-autostart     Register SteamVR application manifest auto-launch\n\
            --unregister-steamvr-autostart   Disable SteamVR application manifest auto-launch\n\
@@ -277,26 +324,57 @@ fn run_render_dashboard_preview(config: &AppConfig, path: &Path) -> Result<(), S
     Ok(())
 }
 
-fn ensure_windows_identity_or_relaunch(
+fn ensure_windows_identity_if_needed(
     original_args: &[String],
     already_relaunched: bool,
+    preference: ListenerBackendPreference,
+    strict_preference: bool,
 ) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
+        if preference == ListenerBackendPreference::WpnDb {
+            return Ok(false);
+        }
         if vr_notifications::platform::windows::current_package_full_name().is_some() {
             return Ok(false);
         }
+        let strict_winrt = strict_preference && preference == ListenerBackendPreference::WinRt;
         if already_relaunched {
-            return Err(
-                "Windows Package Identity is still inactive after automatic registration.\n\
-                 Check that Windows Developer Mode is enabled (Settings -> System -> For developers)."
-                    .to_owned(),
+            if strict_winrt {
+                return Err(
+                    "Windows Package Identity is still inactive after automatic registration.\n\
+                     Check that Windows Developer Mode is enabled (Settings -> System -> For developers), \
+                     or run with `--listener-backend auto` / `--listener-backend wpndb`."
+                        .to_owned(),
+                );
+            }
+            eprintln!(
+                "warning: Windows Package Identity remained inactive after registration; \
+                 falling back to portable wpndatabase.db listener."
             );
+            return Ok(false);
         }
 
-        println!("First-time setup: registering Windows Package Identity automatically...");
-        vr_notifications::platform::windows::register_sparse_identity_for_current_exe()
-            .map_err(|e| e.to_string())?;
+        // Only attempt unsigned Developer-Mode sparse registration when Windows Developer Mode is
+        // enabled (or when `--listener-backend winrt` was explicitly passed on the CLI); otherwise
+        // skip directly to `wpndb` with zero disk writes, zero relaunch, and zero Dev Mode requirement.
+        if !strict_winrt && !vr_notifications::platform::windows::is_developer_mode_enabled() {
+            return Ok(false);
+        }
+
+        println!("First-time setup: registering Windows Package Identity (Developer Mode)...");
+        if let Err(err) =
+            vr_notifications::platform::windows::register_sparse_identity_for_current_exe()
+        {
+            if strict_winrt {
+                return Err(err.to_string());
+            }
+            eprintln!(
+                "warning: Windows Package Identity registration failed ({err}); \
+                 falling back to portable wpndatabase.db listener."
+            );
+            return Ok(false);
+        }
 
         // Windows attaches Package Identity at process creation time, so relaunch ourselves once
         // inheriting stdio and forwarding the child's exact exit code.
@@ -305,9 +383,17 @@ fn ensure_windows_identity_or_relaunch(
         cmd.args(original_args);
         cmd.arg("--identity-relaunched");
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to relaunch with Package Identity: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if !strict_winrt => {
+                eprintln!(
+                    "warning: failed to relaunch with Package Identity ({e}); \
+                     falling back to portable wpndatabase.db listener."
+                );
+                return Ok(false);
+            }
+            Err(e) => return Err(format!("failed to relaunch with Package Identity: {e}")),
+        };
 
         // Ignore Ctrl+C / Ctrl+Break in the waiting parent so the relaunched child can run
         // graceful shutdown (`SteamVrOverlay::shutdown` + WinRT cleanup) before the parent exits.
@@ -323,7 +409,7 @@ fn ensure_windows_identity_or_relaunch(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (original_args, already_relaunched);
+        let _ = (original_args, already_relaunched, preference, strict_preference);
         Ok(false)
     }
 }
@@ -380,11 +466,20 @@ fn run_unregister_identity() -> Result<(), String> {
     }
 }
 
-fn run_probe_windows() -> Result<(), String> {
+fn run_probe_windows(preference: ListenerBackendPreference) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        match vr_notifications::platform::windows::probe_windows_notifications() {
+        match vr_notifications::platform::windows::probe_windows_notifications(preference) {
             Ok(report) => {
+                println!("Listener Backend:         {}", report.backend.as_str());
+                println!(
+                    "Windows Developer Mode:   {}",
+                    if report.developer_mode_enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
                 println!(
                     "Windows Package Identity: {}",
                     report.package_full_name.as_deref().unwrap_or("<none>")
@@ -404,6 +499,7 @@ fn run_probe_windows() -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = preference;
         Err("Windows notification probe is only supported on Windows".to_owned())
     }
 }
@@ -487,26 +583,36 @@ fn run_set_autostart(config: &AppConfig, enable: bool) -> Result<(), String> {
     }
 }
 
-fn run_daemon_headless(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
+fn run_daemon_headless(
+    config: AppConfig,
+    config_path: PathBuf,
+    preference: ListenerBackendPreference,
+    strict_preference: bool,
+) -> Result<(), String> {
     let presenter = HeadlessPresenter::new_connected();
-    run_daemon_with_presenter(config, config_path, presenter)
+    run_daemon_with_presenter(config, config_path, presenter, preference, strict_preference)
 }
 
-fn run_daemon_steamvr(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
+fn run_daemon_steamvr(
+    config: AppConfig,
+    config_path: PathBuf,
+    preference: ListenerBackendPreference,
+    strict_preference: bool,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let Some(_single_instance) = acquire_single_instance_guard()? else {
-        println!("VR Notification System is already running.");
+        println!("Notipop-VR is already running.");
         return Ok(());
     };
 
     #[cfg(feature = "steamvr")]
     {
         let presenter = vr_notifications::vr::steamvr::SteamVrOverlay::new();
-        run_daemon_with_presenter(config, config_path, presenter)
+        run_daemon_with_presenter(config, config_path, presenter, preference, strict_preference)
     }
     #[cfg(not(feature = "steamvr"))]
     {
-        run_daemon_headless(config, config_path)
+        run_daemon_headless(config, config_path, preference, strict_preference)
     }
 }
 
@@ -597,6 +703,8 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     config: AppConfig,
     config_path: PathBuf,
     presenter: P,
+    preference: ListenerBackendPreference,
+    strict_preference: bool,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(256);
     let stop = install_shutdown_signal(tx.clone());
@@ -604,33 +712,45 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     app.set_config_path(config_path);
     if stop.load(Ordering::Acquire) {
         app.shutdown();
-        println!("VR Notification System shut down cleanly.");
+        println!("Notipop-VR shut down cleanly.");
         return Ok(());
     }
 
     #[cfg(target_os = "windows")]
-    let _listener = vr_notifications::platform::windows::WindowsNotificationListener::start(
-        tx,
-        app.cached_icon_apps_handle(),
-        false,
-    )
-    .map_err(|e| e.to_string())?;
+    let listener = {
+        let l =
+            vr_notifications::platform::windows::WindowsNotificationListener::start_with_preference(
+                tx,
+                app.cached_icon_apps_handle(),
+                false,
+                preference,
+                strict_preference,
+            )
+            .map_err(|e| e.to_string())?;
+        app.set_listener_control(l.command_sender(), l.initial_status());
+        l
+    };
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = tx;
+        let _ = (tx, preference, strict_preference);
         return Err("OS notification listener is currently implemented for Windows only".to_owned());
     }
 
     if stop.load(Ordering::Acquire) {
+        drop(listener);
         app.shutdown();
-        println!("VR Notification System shut down cleanly.");
+        println!("Notipop-VR shut down cleanly.");
         return Ok(());
     }
 
-    println!("VR Notification System running (event-driven, idle CPU <0.1%). Press Ctrl+C to exit.");
+    println!(
+        "Notipop-VR running [{}] (event-driven, zero idle renders). Press Ctrl+C to exit.",
+        listener.active_backend().as_str()
+    );
     app.run_event_loop(&rx, &stop);
-    println!("VR Notification System shut down cleanly.");
+    drop(listener);
+    println!("Notipop-VR shut down cleanly.");
     Ok(())
 }
 

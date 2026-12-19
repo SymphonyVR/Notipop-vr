@@ -91,6 +91,19 @@ pub enum PrivacyMode {
     HideTitleAndBody,
 }
 
+/// Windows notification listener backend preference persisted in RON configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ListenerBackendMode {
+    /// Use WinRT `UserNotificationListener` when Windows Package Identity + Developer Mode /
+    /// notification access are available; automatically fall back to portable `wpndatabase.db`.
+    #[default]
+    Auto,
+    /// Prefer official WinRT `UserNotificationListener` (falls back to `WpnDb` if revoked).
+    WinRt,
+    /// Use the zero-Developer-Mode portable `wpndatabase.db` watcher directly.
+    WpnDb,
+}
+
 /// Queue bounds, burst protection, timing, and lifecycle policies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,6 +133,8 @@ pub struct BehaviorConfig {
     /// Optional SteamVR application auto-launch registration (default: enabled on first setup;
     /// can be toggled in the SteamVR Dashboard tab or SteamVR's Startup Overlay Apps menu).
     pub autostart_with_steamvr: bool,
+    /// Preferred Windows notification listener backend (`Auto`, `WinRt`, or `WpnDb`).
+    pub listener_backend: ListenerBackendMode,
     /// Bounded interval for checking SteamVR runtime connectivity while idle (ms).
     pub steamvr_health_check_ms: u64,
 }
@@ -139,6 +154,7 @@ impl Default for BehaviorConfig {
             do_not_disturb: false,
             privacy_mode: PrivacyMode::Off,
             autostart_with_steamvr: true,
+            listener_backend: ListenerBackendMode::Auto,
             steamvr_health_check_ms: 2_000,
         }
     }

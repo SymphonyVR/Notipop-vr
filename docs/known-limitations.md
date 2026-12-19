@@ -1,13 +1,12 @@
-# VR Notification System — Known Limitations
+# Notipop-VR — Known Limitations
 
-## 1. Windows Package Identity (Developer Mode Tested Only)
+## 1. Windows Notification Backends (WinRT vs. Portable `wpndatabase.db`)
 
-WinRT `UserNotificationListener` requires Windows Package Identity. `vr-notifications.exe` registers this **automatically on first launch** (and refreshes it if you move the executable):
+Notipop-VR (`notipop-vr.exe`) supports two Windows notification backends selected automatically (`Auto` by default, switchable live in the SteamVR Dashboard Settings tab or via `--listener-backend` / `notipop-vr.ron`):
 
-- On launch without Package Identity, it writes the embedded `AppxManifest.xml` + minimal assets into `%LOCALAPPDATA%\vr-notifications\identity\`, calls WinRT `PackageManager::RegisterPackageByUriAsync` (`DeveloperMode = true`, zero certificates, zero admin/UAC, zero `makeappx`/`signtool`), and relaunches itself once so Windows attaches Package Identity.
-- Prerequisite: Windows **Developer Mode** enabled (`Settings -> System -> For developers -> Developer Mode`).
-- To remove the registered identity later, run `vr-notifications.exe --unregister-identity`.
-- **Untested non-Developer-Mode path:** Only the Developer Mode automatic flow has been tested end-to-end. Distributing to standard machines with Developer Mode disabled requires packing and code-signing a sparse `.msix` package (`makeappx` + `signtool` with a trusted certificate); `packaging/windows/register-sparse-package.ps1` is an unverified starter script and not a tested deployment pipeline.
+- **Primary (Developer Mode / Package Identity available):** When Windows Package Identity is already active or Windows **Developer Mode** is enabled, Notipop-VR registers its sparse package automatically in `%LOCALAPPDATA%\vr-notifications\identity\` (zero certificates, zero UAC) and uses Microsoft's official WinRT `UserNotificationListener`. Remove the optional identity anytime with `notipop-vr.exe --unregister-identity`. Because Windows assigns Package Identity only at process creation time, if Notipop-VR was launched with Developer Mode disabled, the `WinRT` option remains grayed out and non-selectable in Settings until Developer Mode is enabled and Notipop-VR is restarted; if Developer Mode or WinRT Notification Access is revoked at runtime, Notipop-VR automatically falls back to `WpnDB` and grays out `WinRT` live.
+- **Portable zero-Developer-Mode fallback (`wpndatabase.db`):** When Developer Mode is disabled (standard Windows installations), Notipop-VR skips Package Identity completely and watches `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` via kernel-event overlapped `ReadDirectoryChangesW` + `System32\winsqlite3.dll` (read-only) + `shell:AppsFolder` (`IShellItemImageFactory`) for app names and icons.
+  - *Trade-off:* `wpndatabase.db` is an undocumented internal Windows SQLite schema (stable across Windows 10 1607 through Windows 11 25H2, but Microsoft could alter column names in a future OS update), and reading the current user's local notification database directly does not consult WinRT's per-app Notification Access consent toggle. If you want the official WinRT permission model, enable Developer Mode or package a signed MSIX (`packaging/windows/register-sparse-package.ps1` / SignPath / Store).
 
 ## 2. NexaEngine Embedded Integration & Architecture
 

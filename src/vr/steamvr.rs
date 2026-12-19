@@ -10,9 +10,9 @@ use crate::vr::{
 };
 
 const OVERLAY_KEY: &CStr = c"nexavr.notifications.overlay";
-const OVERLAY_NAME: &CStr = c"VR Notifications";
+const OVERLAY_NAME: &CStr = c"Notipop-VR";
 const DASHBOARD_KEY: &CStr = c"nexavr.notifications.settings";
-const DASHBOARD_NAME: &CStr = c"VR Notifications";
+const DASHBOARD_NAME: &CStr = c"Notipop-VR";
 const APP_KEY: &CStr = c"nexavr.notifications.overlay";
 const DASHBOARD_WIDTH_METERS: f32 = 1.85;
 const DASHBOARD_PIXEL_W: f32 = 1024.0;
@@ -85,7 +85,7 @@ impl SteamVrOverlay {
         let exe_clean = clean_windows_path(&exe)?;
         let exe_json = json_escape(&exe_clean);
         let contents = format!(
-            "{{\n  \"source\": \"builtin\",\n  \"applications\": [\n    {{\n      \"app_key\": \"nexavr.notifications.overlay\",\n      \"launch_type\": \"binary\",\n      \"binary_path_windows\": \"{exe_json}\",\n      \"is_dashboard_overlay\": true,\n      \"strings\": {{\n        \"en_us\": {{\n          \"name\": \"VR Notifications\",\n          \"description\": \"Lightweight OS notification forwarder powered by NexaEngine Embedded\"\n        }}\n      }}\n    }}\n  ]\n}}\n"
+            "{{\n  \"source\": \"builtin\",\n  \"applications\": [\n    {{\n      \"app_key\": \"nexavr.notifications.overlay\",\n      \"launch_type\": \"binary\",\n      \"binary_path_windows\": \"{exe_json}\",\n      \"is_dashboard_overlay\": true,\n      \"strings\": {{\n        \"en_us\": {{\n          \"name\": \"Notipop-VR\",\n          \"description\": \"Notipop-VR — Lightweight OS notification forwarder powered by NexaEngine Embedded\"\n        }}\n      }}\n    }}\n  ]\n}}\n"
         );
         // Skip disk write when the manifest on disk already matches verbatim.
         if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(contents.as_str()) {

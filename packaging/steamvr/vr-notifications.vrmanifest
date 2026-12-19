@@ -4,12 +4,12 @@
     {
       "app_key": "nexavr.notifications.overlay",
       "launch_type": "binary",
-      "binary_path_windows": "../../target/release/vr-notifications.exe",
+      "binary_path_windows": "../../target/release/notipop-vr.exe",
       "is_dashboard_overlay": true,
       "strings": {
         "en_us": {
-          "name": "VR Notifications",
-          "description": "Lightweight OS notification forwarder powered by NexaEngine Embedded"
+          "name": "Notipop-VR",
+          "description": "Notipop-VR — Lightweight OS notification forwarder powered by NexaEngine Embedded"
         }
       }
     }

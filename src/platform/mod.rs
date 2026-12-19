@@ -1,23 +1,138 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
 pub mod wpn_images;
+#[cfg(target_os = "windows")]
+pub mod wpn_listener;
 
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::config::ListenerBackendMode;
 use crate::notification::{Notification, NotificationId, PermissionState};
 
-/// Encoded image payload attached to an incoming notification event.
+/// Alias for [`ListenerBackendMode`] used across platform listener APIs.
+pub type ListenerBackendPreference = ListenerBackendMode;
+
+/// Control commands sent from [`crate::app::NotificationApp`] to the active OS listener supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerCommand {
+    /// Switch or re-evaluate the requested OS notification listener backend at runtime.
+    SetBackendMode(ListenerBackendMode),
+    /// Re-check backend availability and reconcile live notifications.
+    Reconcile,
+    /// Stop the listener supervisor cleanly.
+    Shutdown,
+}
+
+/// Active OS notification listener backend actually running at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveListenerBackend {
+    WinRt,
+    WpnDb,
+}
+
+impl ActiveListenerBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WinRt => "WinRT UserNotificationListener",
+            Self::WpnDb => "Portable wpndatabase.db Watcher (no Developer Mode required)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::WinRt => "WinRT",
+            Self::WpnDb => "WpnDB",
+        }
+    }
+}
+
+/// Live availability and active-runtime state of OS notification backends, kept in sync
+/// between the platform listener supervisor and the SteamVR Dashboard settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendStatus {
+    /// Currently running backend (`None` if both backends are unavailable).
+    pub active: Option<ActiveListenerBackend>,
+    /// Whether WinRT `UserNotificationListener` is currently usable in this process
+    /// (Package Identity present, Developer Mode active if dev-sparse package, access allowed).
+    pub winrt_available: bool,
+    /// Whether the portable `wpndatabase.db` watcher is currently usable.
+    pub wpndb_available: bool,
+}
+
+impl Default for BackendStatus {
+    fn default() -> Self {
+        Self {
+            active: None,
+            winrt_available: false,
+            wpndb_available: true,
+        }
+    }
+}
+
+impl BackendStatus {
+    /// Resolve which concrete backend should run given a requested `mode` and live availability.
+    pub const fn resolve_target(self, mode: ListenerBackendMode) -> Option<ActiveListenerBackend> {
+        match mode {
+            ListenerBackendMode::Auto => {
+                if self.winrt_available {
+                    Some(ActiveListenerBackend::WinRt)
+                } else if self.wpndb_available {
+                    Some(ActiveListenerBackend::WpnDb)
+                } else {
+                    None
+                }
+            }
+            ListenerBackendMode::WinRt => {
+                if self.winrt_available {
+                    Some(ActiveListenerBackend::WinRt)
+                } else if self.wpndb_available {
+                    Some(ActiveListenerBackend::WpnDb)
+                } else {
+                    None
+                }
+            }
+            ListenerBackendMode::WpnDb => {
+                if self.wpndb_available {
+                    Some(ActiveListenerBackend::WpnDb)
+                } else if self.winrt_available {
+                    Some(ActiveListenerBackend::WinRt)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// True when the user explicitly selected a backend that is currently unavailable and the
+    /// supervisor fell back to the other backend.
+    pub const fn is_fallback_for(self, mode: ListenerBackendMode) -> bool {
+        matches!(
+            (mode, self.active),
+            (ListenerBackendMode::WinRt, Some(ActiveListenerBackend::WpnDb))
+                | (ListenerBackendMode::WpnDb, Some(ActiveListenerBackend::WinRt))
+        )
+    }
+}
+
+/// Encoded or owned straight-BGRA8 image payload attached to an incoming notification event.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NotificationImage {
-    /// Encoded image bytes (PNG/JPEG/BMP/ICO), bounded to <= 4 MiB.
+    /// Encoded image bytes (PNG/JPEG/BMP/ICO) when `raw_bgra_dimensions` is `None`, or tightly
+    /// packed straight BGRA8 bytes (`w * h * 4`, `w, h <= MAX_DECODED_ICON_EDGE`) when
+    /// `raw_bgra_dimensions` is `Some((w, h))`.
     pub bytes: Vec<u8>,
     /// Optional content-addressed cache key (`Some("img:<hash>")`) for a per-notification
     /// custom image (e.g. Discord PFP / sender avatar / inline image). `None` indicates a
     /// reusable application-wide logo keyed by sanitized `app_id`.
     pub custom_key: Option<String>,
     /// Whether the notification requested circular cropping (`hint-crop="circle"`).
+    /// Applies only to encoded images (`raw_bgra_dimensions == None`); raw BGRA8 app logos use
+    /// the standard concentric rounded-rect corner mask inside `AppIcon::from_bgra8_owned`.
     pub circle_crop: bool,
+    /// `None` for encoded image blobs; `Some((width, height))` for pre-decoded straight BGRA8
+    /// pixels (e.g. Win32 `IShellItemImageFactory` HBITMAP icons, zero PNG round-trip & zero swizzle).
+    pub raw_bgra_dimensions: Option<(u32, u32)>,
 }
 
 impl NotificationImage {
@@ -26,6 +141,16 @@ impl NotificationImage {
             bytes,
             custom_key: None,
             circle_crop: false,
+            raw_bgra_dimensions: None,
+        }
+    }
+
+    pub fn app_logo_bgra8(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self {
+            bytes: bgra,
+            custom_key: None,
+            circle_crop: false,
+            raw_bgra_dimensions: Some((width, height)),
         }
     }
 
@@ -34,6 +159,7 @@ impl NotificationImage {
             bytes,
             custom_key: Some(key),
             circle_crop,
+            raw_bgra_dimensions: None,
         }
     }
 }
@@ -44,6 +170,7 @@ impl fmt::Debug for NotificationImage {
             .field("bytes", &self.bytes.len())
             .field("has_custom_key", &self.custom_key.is_some())
             .field("circle_crop", &self.circle_crop)
+            .field("raw_bgra_dimensions", &self.raw_bgra_dimensions)
             .finish()
     }
 }
@@ -61,6 +188,9 @@ pub enum PlatformEvent {
     /// Snapshot of currently live OS notification IDs emitted on startup or reconnect.
     ReconciledLiveIds(HashSet<NotificationId>),
     PermissionChanged(PermissionState),
+    /// Live listener backend availability or active-backend change (e.g., runtime switch from
+    /// Dashboard Settings, or automatic fallback when Dev Mode / WinRT access is revoked).
+    BackendStatusChanged(BackendStatus),
     /// Immediate process shutdown wakeup (e.g. from Win32 console Ctrl+C / Close handler).
     ShutdownRequested,
 }
@@ -101,9 +231,11 @@ pub struct LogoProbeEntry {
     pub status: String,
 }
 
-/// Diagnostics returned by the Phase 0 Windows listener probe.
+/// Diagnostics returned by the Windows listener probe.
 #[derive(Debug, Clone)]
 pub struct PlatformProbeReport {
+    pub backend: ActiveListenerBackend,
+    pub developer_mode_enabled: bool,
     pub package_full_name: Option<String>,
     pub access_status: PermissionState,
     pub active_toast_count: usize,

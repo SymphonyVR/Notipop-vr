@@ -9,7 +9,7 @@ use crate::notification::{
     AppIcon, EnqueueOutcome, FilterDecision, IconCache, Notification, NotificationFilter,
     NotificationId, NotificationQueue, PermissionState, QueueEvent, QueueStats,
 };
-use crate::platform::PlatformEvent;
+use crate::platform::{BackendStatus, ListenerCommand, PlatformEvent};
 use crate::scheduler::{DashboardMode, FadeAction, ReactiveScheduler};
 use crate::ui::{
     DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState,
@@ -34,6 +34,7 @@ pub struct NotificationApp<P: VrPresenter> {
     renderer: EmbeddedNotificationRenderer,
     presenter: P,
     scheduler: ReactiveScheduler,
+    listener_cmd_tx: Option<mpsc::Sender<ListenerCommand>>,
     dashboard_state: DashboardState,
     /// Lazily allocated ONLY while the SteamVR Dashboard tab is focused (0 B when inactive).
     dashboard_renderer: Option<DashboardRenderer>,
@@ -87,7 +88,7 @@ impl<P: VrPresenter> NotificationApp<P> {
         Self {
             config,
             saved_config,
-            config_path: PathBuf::from("vr-notifications.ron"),
+            config_path: PathBuf::from("notipop-vr.ron"),
             filter,
             queue,
             icons,
@@ -95,6 +96,7 @@ impl<P: VrPresenter> NotificationApp<P> {
             renderer,
             presenter,
             scheduler,
+            listener_cmd_tx: None,
             dashboard_state,
             dashboard_renderer: None,
             dashboard_events: Vec::with_capacity(64),
@@ -112,6 +114,17 @@ impl<P: VrPresenter> NotificationApp<P> {
     /// Set the exact RON file path used when the user explicitly clicks **Save** in SteamVR.
     pub fn set_config_path(&mut self, path: PathBuf) {
         self.config_path = path;
+    }
+
+    /// Attach the live OS listener control channel and initial backend availability status so
+    /// Dashboard Settings stays in sync with runtime switches and automatic fallbacks.
+    pub fn set_listener_control(
+        &mut self,
+        cmd_tx: mpsc::Sender<ListenerCommand>,
+        initial_status: BackendStatus,
+    ) {
+        self.listener_cmd_tx = Some(cmd_tx);
+        let _ = self.dashboard_state.set_backend_status(initial_status);
     }
 
     pub fn saved_config(&self) -> &AppConfig {
@@ -237,28 +250,33 @@ impl<P: VrPresenter> NotificationApp<P> {
                                 // (zero String alloc and zero discarded Arc clone on cache hit).
                                 let decoded_ok = if self.icons.peek(key_ref).is_some() {
                                     true
-                                } else if let Some((_, evicted)) = self
-                                    .icons
-                                    .insert_encoded_with_options(
-                                        key_ref,
-                                        &img.bytes,
-                                        img.circle_crop,
-                                    )
-                                {
-                                    if let Ok(mut guard) = self.cached_icon_apps.lock() {
-                                        if let Some(ref evicted_key) = evicted {
-                                            guard.remove(evicted_key);
-                                        }
-                                        if is_app_logo {
-                                            guard.insert(clean.app_id.clone());
-                                        }
-                                    }
-                                    if let Some(evicted_key) = evicted {
-                                        self.renderer.evict_icon(&evicted_key);
-                                    }
-                                    true
                                 } else {
-                                    false
+                                    let inserted = if let Some((rw, rh)) = img.raw_bgra_dimensions {
+                                        AppIcon::from_bgra8_owned(rw, rh, img.bytes, 0)
+                                            .map(|ic| self.icons.insert_icon(key_ref, ic))
+                                    } else {
+                                        self.icons.insert_encoded_with_options(
+                                            key_ref,
+                                            &img.bytes,
+                                            img.circle_crop,
+                                        )
+                                    };
+                                    if let Some((_, evicted)) = inserted {
+                                        if let Ok(mut guard) = self.cached_icon_apps.lock() {
+                                            if let Some(ref evicted_key) = evicted {
+                                                guard.remove(evicted_key);
+                                            }
+                                            if is_app_logo {
+                                                guard.insert(clean.app_id.clone());
+                                            }
+                                        }
+                                        if let Some(evicted_key) = evicted {
+                                            self.renderer.evict_icon(&evicted_key);
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 };
 
                                 if decoded_ok
@@ -291,6 +309,11 @@ impl<P: VrPresenter> NotificationApp<P> {
                 if matches!(state, PermissionState::Denied | PermissionState::Unsupported) {
                     let ev = self.queue.clear_all();
                     self.apply_queue_event_deferred(ev);
+                }
+            }
+            PlatformEvent::BackendStatusChanged(status) => {
+                if self.dashboard_state.set_backend_status(status) && self.dashboard_state.active {
+                    self.dashboard_submit_pending = true;
                 }
             }
             PlatformEvent::ShutdownRequested => return true,
@@ -744,6 +767,7 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     fn apply_staged_config(&mut self, _now: Instant) -> bool {
         let prev_autostart = self.config.behavior.autostart_with_steamvr;
+        let prev_backend = self.config.behavior.listener_backend;
         self.config = self.dashboard_state.staged.clone().validated();
         let mut autostart_ok = true;
         if self.config.behavior.autostart_with_steamvr != prev_autostart
@@ -758,6 +782,13 @@ impl<P: VrPresenter> NotificationApp<P> {
             }
         }
         self.dashboard_state.staged = self.config.clone();
+        if self.config.behavior.listener_backend != prev_backend
+            && let Some(ref tx) = self.listener_cmd_tx
+        {
+            let _ = tx.send(ListenerCommand::SetBackendMode(
+                self.config.behavior.listener_backend,
+            ));
+        }
         self.filter
             .update_config(self.config.filter.clone(), &self.config.behavior);
         self.queue.update_config(&self.config.behavior);

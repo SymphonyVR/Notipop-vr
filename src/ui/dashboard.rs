@@ -24,7 +24,8 @@ use nexa_render_core::{
 };
 use nexa_render_cpu::{PreparedText, TexturePixelMirror, render_frame_with_background};
 
-use crate::config::{AppConfig, PrivacyMode};
+use crate::config::{AppConfig, ListenerBackendMode, PrivacyMode};
+use crate::platform::BackendStatus;
 use crate::ui::layout::PixelRect;
 use crate::vr::DashboardEvent;
 
@@ -44,6 +45,7 @@ const DASHBOARD_STRAIGHT_RIM_WEIGHT: f32 = (0.85 / 1.35) * 0.55;
 
 const SURFACE_PANEL: [f32; 4] = [0.018, 0.026, 0.044, 1.0];
 const SURFACE_HOVER: [f32; 4] = [0.032, 0.048, 0.080, 1.0];
+const SURFACE_DISABLED: [f32; 4] = [0.013, 0.014, 0.017, 1.0];
 const TRACK_BG: [f32; 4] = [0.030, 0.042, 0.068, 1.0];
 const ACCENT_TOP: [f32; 4] = [0.12, 0.36, 0.92, 1.0];
 const ACCENT_BOTTOM: [f32; 4] = [0.08, 0.24, 0.72, 1.0];
@@ -55,6 +57,7 @@ const SAVE_HOVER_TOP: [f32; 4] = [0.06, 0.58, 0.32, 1.0];
 const SAVE_HOVER_BOTTOM: [f32; 4] = [0.03, 0.42, 0.22, 1.0];
 const BORDER_SUBTLE: [f32; 4] = [0.14, 0.20, 0.32, 0.70];
 const BORDER_ACTIVE: [f32; 4] = [0.38, 0.62, 1.0, 0.90];
+const BORDER_DISABLED: [f32; 4] = [0.055, 0.060, 0.068, 0.65];
 const THUMB_COLOR: [f32; 4] = [0.92, 0.96, 1.0, 1.0];
 const DIVIDER_COLOR: [f32; 4] = [0.055, 0.078, 0.12, 1.0];
 
@@ -65,6 +68,7 @@ const STATUS_ERROR_DOT: [f32; 4] = [0.92, 0.10, 0.10, 1.0];
 
 const TEXT_PRIMARY: [u8; 4] = [248, 251, 255, 255];
 const TEXT_MUTED: [u8; 4] = [166, 184, 210, 255];
+const TEXT_DISABLED: [u8; 4] = [108, 114, 126, 255];
 const TEXT_ACCENT: [u8; 4] = [138, 192, 255, 255];
 const TEXT_SAVED: [u8; 4] = [110, 236, 162, 255];
 const TEXT_APPLIED: [u8; 4] = [130, 206, 255, 255];
@@ -152,6 +156,10 @@ pub enum ControlId {
     TogglePrivacy,
     ToggleAutostart,
     ToggleFaceViewer,
+    // Appearance listener backend mode selector (3, synced live with OS fallback state)
+    BackendAuto,
+    BackendWinRt,
+    BackendWpnDb,
     // Persistent footer buttons (5)
     FooterPreview,
     FooterRevert,
@@ -266,27 +274,47 @@ const APPEARANCE_TOGGLES: [ButtonSpec; 5] = [
     ButtonSpec {
         id: ControlId::ToggleAutoPpd,
         label: "Auto PPD: ON",
-        rect: PixelRect { x: 44, y: 500, w: 176, h: 52 },
+        rect: PixelRect { x: 44, y: 486, w: 176, h: 48 },
     },
     ButtonSpec {
         id: ControlId::ToggleDnd,
         label: "DND: OFF",
-        rect: PixelRect { x: 232, y: 500, w: 176, h: 52 },
+        rect: PixelRect { x: 232, y: 486, w: 176, h: 48 },
     },
     ButtonSpec {
         id: ControlId::TogglePrivacy,
         label: "Privacy: Off",
-        rect: PixelRect { x: 420, y: 500, w: 176, h: 52 },
+        rect: PixelRect { x: 420, y: 486, w: 176, h: 48 },
     },
     ButtonSpec {
         id: ControlId::ToggleAutostart,
         label: "Autostart: ON",
-        rect: PixelRect { x: 608, y: 500, w: 180, h: 52 },
+        rect: PixelRect { x: 608, y: 486, w: 180, h: 48 },
     },
     ButtonSpec {
         id: ControlId::ToggleFaceViewer,
         label: "Face Eyes: ON",
-        rect: PixelRect { x: 800, y: 500, w: 180, h: 52 },
+        rect: PixelRect { x: 800, y: 486, w: 180, h: 48 },
+    },
+];
+
+// Listener backend row on Appearance tab (y = 550..598, aligned with columns above).
+const BACKEND_LABEL_RECT: PixelRect = PixelRect { x: 44, y: 558, w: 364, h: 36 };
+const BACKEND_BUTTONS: [ButtonSpec; 3] = [
+    ButtonSpec {
+        id: ControlId::BackendAuto,
+        label: "Auto",
+        rect: PixelRect { x: 420, y: 550, w: 176, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::BackendWinRt,
+        label: "WinRT",
+        rect: PixelRect { x: 608, y: 550, w: 180, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::BackendWpnDb,
+        label: "WpnDB",
+        rect: PixelRect { x: 800, y: 550, w: 180, h: 48 },
     },
 ];
 
@@ -356,6 +384,8 @@ pub struct DashboardState {
     pub preview_enabled: bool,
     pub last_save_error: bool,
     pub staged: AppConfig,
+    /// Live OS notification backend availability & active fallback status.
+    pub backend_status: BackendStatus,
     hovered: Option<ControlId>,
     dragging: Option<ControlId>,
     hmd_resize_dirty: bool,
@@ -370,10 +400,34 @@ impl DashboardState {
             preview_enabled: true,
             last_save_error: false,
             staged: initial.clone(),
+            backend_status: BackendStatus::default(),
             hovered: None,
             dragging: None,
             hmd_resize_dirty: false,
             needs_render: true,
+        }
+    }
+
+    /// Sync live OS listener backend availability and active/fallback status into the UI.
+    /// Returns `true` if status changed and a redraw is needed.
+    pub fn set_backend_status(&mut self, status: BackendStatus) -> bool {
+        if self.backend_status == status {
+            return false;
+        }
+        self.backend_status = status;
+        self.needs_render = true;
+        true
+    }
+
+    /// Whether `id` is currently interactive (unavailable backends render gray & are non-selectable).
+    pub fn is_control_enabled(&self, id: ControlId) -> bool {
+        match id {
+            ControlId::BackendAuto => {
+                self.backend_status.winrt_available || self.backend_status.wpndb_available
+            }
+            ControlId::BackendWinRt => self.backend_status.winrt_available,
+            ControlId::BackendWpnDb => self.backend_status.wpndb_available,
+            _ => true,
         }
     }
 
@@ -532,6 +586,11 @@ impl DashboardState {
                         return Some(btn.id);
                     }
                 }
+                for btn in BACKEND_BUTTONS {
+                    if contains_f32(btn.rect, x, y) {
+                        return self.is_control_enabled(btn.id).then_some(btn.id);
+                    }
+                }
             }
         }
         None
@@ -601,6 +660,9 @@ impl DashboardState {
     }
 
     fn activate_button(&mut self, id: ControlId, action: &mut DashboardAction) {
+        if !self.is_control_enabled(id) {
+            return;
+        }
         match id {
             ControlId::TabPlacement => {
                 if self.tab != DashboardTab::Placement {
@@ -707,6 +769,19 @@ impl DashboardState {
                 self.last_save_error = false;
                 self.needs_render = true;
             }
+            ControlId::BackendAuto | ControlId::BackendWinRt | ControlId::BackendWpnDb => {
+                let next = match id {
+                    ControlId::BackendAuto => ListenerBackendMode::Auto,
+                    ControlId::BackendWinRt => ListenerBackendMode::WinRt,
+                    ControlId::BackendWpnDb => ListenerBackendMode::WpnDb,
+                    _ => unreachable!(),
+                };
+                if self.staged.behavior.listener_backend != next {
+                    self.staged.behavior.listener_backend = next;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
             ControlId::FooterPreview => {
                 self.preview_enabled = !self.preview_enabled;
                 self.needs_render = true;
@@ -725,6 +800,7 @@ impl DashboardState {
                 self.staged.behavior.privacy_mode = defaults.behavior.privacy_mode;
                 self.staged.behavior.autostart_with_steamvr =
                     defaults.behavior.autostart_with_steamvr;
+                self.staged.behavior.listener_backend = defaults.behavior.listener_backend;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -882,6 +958,7 @@ pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
         && a.behavior.do_not_disturb == b.behavior.do_not_disturb
         && a.behavior.privacy_mode == b.behavior.privacy_mode
         && a.behavior.autostart_with_steamvr == b.behavior.autostart_with_steamvr
+        && a.behavior.listener_backend == b.behavior.listener_backend
 }
 
 /// Snapshot of the last rendered dashboard UI state so subsequent reactive updates compute
@@ -899,6 +976,9 @@ struct DashboardSnapshot {
     privacy: PrivacyMode,
     autostart: bool,
     face_viewer: bool,
+    listener_backend: ListenerBackendMode,
+    active_backend_mode: ListenerBackendMode,
+    backend_status: BackendStatus,
     preview_enabled: bool,
     unapplied: bool,
     unsaved: bool,
@@ -920,6 +1000,9 @@ impl Default for DashboardSnapshot {
             privacy: PrivacyMode::Off,
             autostart: true,
             face_viewer: true,
+            listener_backend: ListenerBackendMode::Auto,
+            active_backend_mode: ListenerBackendMode::Auto,
+            backend_status: BackendStatus::default(),
             preview_enabled: true,
             unapplied: false,
             unsaved: false,
@@ -957,6 +1040,12 @@ pub struct DashboardRenderer {
     sub_btn_nodes: [RenderNodeId; MAX_SUB_BUTTONS],
     sub_btn_text_nodes: [RenderNodeId; MAX_SUB_BUTTONS],
     sub_btn_runs: [TextRunHandle; MAX_SUB_BUTTONS],
+
+    backend_label_node: RenderNodeId,
+    backend_label_run: TextRunHandle,
+    backend_btn_nodes: [RenderNodeId; 3],
+    backend_btn_text_nodes: [RenderNodeId; 3],
+    backend_btn_runs: [TextRunHandle; 3],
 
     footer_btn_nodes: [RenderNodeId; 5],
     footer_btn_runs: [TextRunHandle; 5],
@@ -1005,7 +1094,7 @@ impl DashboardRenderer {
 
         // Title & subtitle.
         let title_node = world.create_node(spatial_from_rect(TITLE_TEXT_RECT, true));
-        let title_run = world.create_text_run(Arc::from("VR Notifications"));
+        let title_run = world.create_text_run(Arc::from("Notipop-VR"));
         world.set_text(
             title_node,
             TextInstance {
@@ -1163,6 +1252,29 @@ impl DashboardRenderer {
             run
         });
 
+        // Listener backend selector row (Appearance tab only).
+        let backend_label_node =
+            world.create_node(spatial_from_rect(BACKEND_LABEL_RECT, false));
+        let backend_label_run = world.create_text_run(Arc::from("Listener"));
+        let backend_btn_nodes: [RenderNodeId; 3] = std::array::from_fn(|i| {
+            world.create_node(spatial_from_rect(BACKEND_BUTTONS[i].rect, false))
+        });
+        let backend_btn_text_nodes: [RenderNodeId; 3] = std::array::from_fn(|i| {
+            let r = BACKEND_BUTTONS[i].rect;
+            world.create_node(spatial_from_rect(
+                PixelRect {
+                    x: r.x + 8,
+                    y: r.y + 4,
+                    w: r.w - 16,
+                    h: r.h - 14,
+                },
+                false,
+            ))
+        });
+        let backend_btn_runs: [TextRunHandle; 3] = std::array::from_fn(|i| {
+            world.create_text_run(Arc::from(BACKEND_BUTTONS[i].label))
+        });
+
         // Persistent footer buttons.
         let footer_btn_nodes: [RenderNodeId; 5] = std::array::from_fn(|i| {
             world.create_node(spatial_from_rect(FOOTER_BUTTONS[i].rect, true))
@@ -1219,11 +1331,16 @@ impl DashboardRenderer {
             sub_btn_nodes,
             sub_btn_text_nodes,
             sub_btn_runs,
+            backend_label_node,
+            backend_label_run,
+            backend_btn_nodes,
+            backend_btn_text_nodes,
+            backend_btn_runs,
             footer_btn_nodes,
             footer_btn_runs,
             cpu_words: vec![0u32; pixel_count],
             rgba_out: vec![0u8; pixel_count * 4],
-            damage: Vec::with_capacity(20),
+            damage: Vec::with_capacity(24),
             scratch_val: String::with_capacity(64),
             prev: DashboardSnapshot::default(),
         }
@@ -1270,6 +1387,9 @@ impl DashboardRenderer {
         let privacy = state.staged.behavior.privacy_mode;
         let autostart = state.staged.behavior.autostart_with_steamvr;
         let face_viewer = state.staged.overlay.face_viewer;
+        let listener_backend = state.staged.behavior.listener_backend;
+        let active_backend_mode = active.behavior.listener_backend;
+        let backend_status = state.backend_status;
         let sliders: &[SliderSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_SLIDERS,
             DashboardTab::Appearance => &APPEARANCE_SLIDERS,
@@ -1554,6 +1674,168 @@ impl DashboardRenderer {
             }
         }
 
+        // 4b. Update Appearance listener backend selector row (synced live with OS fallback state).
+        match state.tab {
+            DashboardTab::Appearance => {
+                let label_dirty = full_frame
+                    || self.prev.backend_status != backend_status
+                    || self.prev.active_backend_mode != active_backend_mode;
+                if label_dirty {
+                    self.world.update_node(
+                        self.backend_label_node,
+                        spatial_from_rect(BACKEND_LABEL_RECT, true),
+                    );
+                    self.scratch_val.clear();
+                    let label_color = match backend_status.active {
+                        Some(running) if backend_status.is_fallback_for(active_backend_mode) => {
+                            let _ = write!(
+                                self.scratch_val,
+                                "Listener (Fallback: {})",
+                                running.short_label()
+                            );
+                            TEXT_UNAPPLIED
+                        }
+                        Some(running) => {
+                            let _ = write!(
+                                self.scratch_val,
+                                "Listener (Active: {})",
+                                running.short_label()
+                            );
+                            TEXT_PRIMARY
+                        }
+                        None => {
+                            self.scratch_val.push_str("Listener (Unavailable)");
+                            TEXT_ERROR
+                        }
+                    };
+                    set_text_run_if_changed(
+                        &mut self.world,
+                        self.backend_label_run,
+                        &self.scratch_val,
+                    );
+                    self.world.set_text(
+                        self.backend_label_node,
+                        TextInstance {
+                            run: self.backend_label_run,
+                            style: TextStyle {
+                                font_size: 20.0,
+                                color: label_color,
+                                alignment: TextAlign::Left,
+                            },
+                            paint_key: PaintKey { order: 188, layer: 0 },
+                        },
+                    );
+                    if !full_frame {
+                        self.damage.push(padded_damage(BACKEND_LABEL_RECT, 4));
+                    }
+                }
+
+                for (i, spec) in BACKEND_BUTTONS.iter().enumerate() {
+                    let btn_mode = match spec.id {
+                        ControlId::BackendAuto => ListenerBackendMode::Auto,
+                        ControlId::BackendWinRt => ListenerBackendMode::WinRt,
+                        ControlId::BackendWpnDb => ListenerBackendMode::WpnDb,
+                        _ => unreachable!(),
+                    };
+                    let enabled = state.is_control_enabled(spec.id);
+                    let prev_enabled = match spec.id {
+                        ControlId::BackendAuto => {
+                            self.prev.backend_status.winrt_available
+                                || self.prev.backend_status.wpndb_available
+                        }
+                        ControlId::BackendWinRt => self.prev.backend_status.winrt_available,
+                        ControlId::BackendWpnDb => self.prev.backend_status.wpndb_available,
+                        _ => true,
+                    };
+                    let selected = enabled && listener_backend == btn_mode;
+                    let prev_selected = prev_enabled && self.prev.listener_backend == btn_mode;
+                    let now_hov = enabled && hovered == Some(spec.id);
+                    let prev_hov = prev_enabled && self.prev.hovered == Some(spec.id);
+
+                    if !full_frame
+                        && enabled == prev_enabled
+                        && selected == prev_selected
+                        && now_hov == prev_hov
+                    {
+                        continue;
+                    }
+
+                    self.world
+                        .update_node(self.backend_btn_nodes[i], spatial_from_rect(spec.rect, true));
+                    let panel = if !enabled {
+                        solid_panel(
+                            SURFACE_DISABLED,
+                            10.0,
+                            190 + i as u64,
+                            Some(BORDER_DISABLED),
+                        )
+                    } else if selected {
+                        gradient_panel(
+                            if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                            if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                            10.0,
+                            190 + i as u64,
+                            Some(BORDER_ACTIVE),
+                        )
+                    } else {
+                        solid_panel(
+                            if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                            10.0,
+                            190 + i as u64,
+                            Some(if now_hov { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                        )
+                    };
+                    self.world.set_panel(self.backend_btn_nodes[i], panel);
+
+                    let text_rect = PixelRect {
+                        x: spec.rect.x + 8,
+                        y: spec.rect.y + 4,
+                        w: spec.rect.w - 16,
+                        h: spec.rect.h - 14,
+                    };
+                    self.world.update_node(
+                        self.backend_btn_text_nodes[i],
+                        spatial_from_rect(text_rect, true),
+                    );
+                    self.world.set_text(
+                        self.backend_btn_text_nodes[i],
+                        TextInstance {
+                            run: self.backend_btn_runs[i],
+                            style: TextStyle {
+                                font_size: 19.0,
+                                color: if enabled { TEXT_PRIMARY } else { TEXT_DISABLED },
+                                alignment: TextAlign::Center,
+                            },
+                            paint_key: PaintKey {
+                                order: 195 + i as u64,
+                                layer: 0,
+                            },
+                        },
+                    );
+                    if !full_frame {
+                        self.damage.push(padded_damage(spec.rect, 4));
+                    }
+                }
+            }
+            DashboardTab::Placement if full_frame => {
+                self.world.update_node(
+                    self.backend_label_node,
+                    spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                );
+                for i in 0..3 {
+                    self.world.update_node(
+                        self.backend_btn_nodes[i],
+                        spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                    );
+                    self.world.update_node(
+                        self.backend_btn_text_nodes[i],
+                        spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
+                    );
+                }
+            }
+            DashboardTab::Placement => {}
+        }
+
         // 5. Update persistent footer buttons.
         for (i, spec) in FOOTER_BUTTONS.iter().enumerate() {
             let now_hov = hovered == Some(spec.id);
@@ -1662,6 +1944,9 @@ impl DashboardRenderer {
             privacy,
             autostart,
             face_viewer,
+            listener_backend,
+            active_backend_mode,
+            backend_status,
             preview_enabled: state.preview_enabled,
             unapplied,
             unsaved,
@@ -2091,6 +2376,7 @@ mod tests {
             .into_iter()
             .chain(PLACEMENT_PRESETS)
             .chain(APPEARANCE_TOGGLES)
+            .chain(BACKEND_BUTTONS)
             .chain(FOOTER_BUTTONS)
         {
             assert!(btn.rect.x + btn.rect.w <= DASHBOARD_WIDTH - CARD_PAD);
@@ -2187,6 +2473,49 @@ mod tests {
             let _ = state.handle_event(DashboardEvent::PointerDown { x: bx, y: by });
             assert_parity(&mut inc, &state, &active, &saved, res, btn.label);
         }
+
+        // 7. Backend selector live availability sync + partial-rect parity (enabled -> disabled -> fallback).
+        use crate::platform::ActiveListenerBackend;
+        state.set_backend_status(BackendStatus {
+            active: Some(ActiveListenerBackend::WinRt),
+            winrt_available: true,
+            wpndb_available: true,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "backend status both available");
+
+        // Click WinRT, then WpnDB, then Auto.
+        for btn in [BACKEND_BUTTONS[1], BACKEND_BUTTONS[2], BACKEND_BUTTONS[0]] {
+            let bx = btn.rect.x as f32 + 20.0;
+            let by = btn.rect.y as f32 + 20.0;
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: bx, y: by });
+            assert_parity(&mut inc, &state, &active, &saved, res, btn.label);
+        }
+
+        // Revoke WinRT (Dev Mode off) while active config preferred WinRT -> grayed-out + Fallback label.
+        active.behavior.listener_backend = ListenerBackendMode::WinRt;
+        state.staged.behavior.listener_backend = ListenerBackendMode::WinRt;
+        state.set_backend_status(BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: false,
+            wpndb_available: true,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "backend WinRT revoked fallback");
+
+        // Unavailable WinRT button must be strictly non-selectable (no state mutation, no redraw).
+        state.staged.behavior.listener_backend = ListenerBackendMode::Auto;
+        assert_parity(&mut inc, &state, &active, &saved, res, "staged back to Auto while WinRT gray");
+        let _ = state.take_needs_render();
+        let winrt_btn = BACKEND_BUTTONS[1].rect;
+        let act_disabled = state.handle_event(DashboardEvent::PointerDown {
+            x: winrt_btn.x as f32 + 20.0,
+            y: winrt_btn.y as f32 + 20.0,
+        });
+        assert!(!act_disabled.should_render_dashboard, "clicking disabled WinRT must be a no-op");
+        assert_eq!(
+            state.staged.behavior.listener_backend,
+            ListenerBackendMode::Auto,
+            "clicking disabled WinRT must not mutate staged backend"
+        );
         assert!(inc.render_if_dirty(&state, &active, &saved, res).is_none());
 
         // Manual Yaw pointer drag disables face_viewer; Defaults restores both autostart & face_viewer.

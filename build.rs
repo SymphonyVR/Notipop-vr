@@ -17,7 +17,7 @@ fn main() {
         // link.exe /MANIFESTINPUT rejects `\\?\` paths on some Windows SDK versions.
         let raw = abs.to_string_lossy();
         let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        println!("cargo:rustc-link-arg-bin=vr-notifications=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bin=vr-notifications=/MANIFESTINPUT:{clean}");
+        println!("cargo:rustc-link-arg-bin=notipop-vr=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=notipop-vr=/MANIFESTINPUT:{clean}");
     }
 }

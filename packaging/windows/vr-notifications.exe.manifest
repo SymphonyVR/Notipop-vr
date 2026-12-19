@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity
-      version="0.1.0.0"
+      version="0.2.0.0"
       processorArchitecture="*"
       name="NexaVR.Notifications"
       type="win32" />
-  <description>VR Notification System powered by NexaEngine Embedded</description>
+  <description>Notipop-VR powered by NexaEngine Embedded</description>
   <!-- Links the Win32 executable to its sparse MSIX package identity so Windows
        grants access to WinRT UserNotificationListener when registered. -->
   <msix xmlns="urn:schemas-microsoft-com:msix.v1"

@@ -1,4 +1,4 @@
-# VR Notification System — Performance Qualification
+# Notipop-VR — Performance Qualification
 
 ## Reference Environment
 

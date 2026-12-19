@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Build, verify, and package a portable Windows x64 release archive of vr-notifications.
+    Build, verify, and package a portable Windows x64 release archive of Notipop-VR.
 .DESCRIPTION
-    Compiles the release binary, runs clippy and unit/integration tests (unless -SkipTests is passed),
-    generates a sample `vr-notifications.ron.example`, bundles documentation and required licenses
-    (`LICENSE-MIT`, `LICENSE-APACHE`, and `OFL-NotoSansJP.txt` for the embedded font),
-    creates `dist/vr-notifications-v<version>-win64.zip`, and writes LF-delimited `SHA256SUMS.txt`.
+    Compiles the release binary (`notipop-vr.exe`), runs clippy and unit/integration tests
+    (unless -SkipTests is passed), generates a sample `notipop-vr.ron.example`, bundles
+    documentation and required licenses (`LICENSE-MIT`, `LICENSE-APACHE`, and
+    `OFL-NotoSansJP.txt` for the embedded font), creates `dist/notipop-vr-v<version>-win64.zip`,
+    and writes LF-delimited `SHA256SUMS.txt`.
 #>
 param(
     [switch]$SkipTests
@@ -21,7 +22,7 @@ try {
         throw "Could not parse [package] version from Cargo.toml"
     }
     $version = $Matches[1]
-    Write-Host "Packaging vr-notifications v$version (Windows x64)..."
+    Write-Host "Packaging Notipop-VR v$version (Windows x64)..."
 
     if (-not $SkipTests) {
         Write-Host "Running clippy and test suite..."
@@ -35,13 +36,13 @@ try {
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
-    $exePath = Join-Path $repoRoot "target\release\vr-notifications.exe"
+    $exePath = Join-Path $repoRoot "target\release\notipop-vr.exe"
     if (-not (Test-Path $exePath)) {
         throw "Missing release binary: $exePath"
     }
 
     $distRoot = Join-Path $repoRoot "dist"
-    $bundleName = "vr-notifications-v$version-win64"
+    $bundleName = "notipop-vr-v$version-win64"
     $stageDir = Join-Path $distRoot $bundleName
     $zipPath = Join-Path $distRoot "$bundleName.zip"
 
@@ -49,7 +50,7 @@ try {
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     New-Item -ItemType Directory -Path (Join-Path $stageDir "docs") -Force | Out-Null
 
-    Copy-Item $exePath -Destination (Join-Path $stageDir "vr-notifications.exe")
+    Copy-Item $exePath -Destination (Join-Path $stageDir "notipop-vr.exe")
     Copy-Item (Join-Path $repoRoot "README.md") -Destination (Join-Path $stageDir "README.md")
     Copy-Item (Join-Path $repoRoot "docs\*.md") -Destination (Join-Path $stageDir "docs")
     Copy-Item (Join-Path $repoRoot "LICENSE-MIT") -Destination (Join-Path $stageDir "LICENSE-MIT")
@@ -57,17 +58,17 @@ try {
     Copy-Item (Join-Path $repoRoot "vendor\nexa-engine\assets\fonts\OFL-NotoSansJP.txt") `
         -Destination (Join-Path $stageDir "OFL-NotoSansJP.txt")
 
-    $exampleConfig = Join-Path $stageDir "vr-notifications.ron.example"
+    $exampleConfig = Join-Path $stageDir "notipop-vr.ron.example"
     & $exePath --write-default-config $exampleConfig
-    if ($LASTEXITCODE -ne 0) { throw "Failed to generate vr-notifications.ron.example" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to generate notipop-vr.ron.example" }
 
     Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
-    $stagedExe = Join-Path $stageDir "vr-notifications.exe"
+    $stagedExe = Join-Path $stageDir "notipop-vr.exe"
     $exeHash = (Get-FileHash -Path $stagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumsPath = Join-Path $distRoot "SHA256SUMS.txt"
-    $sumsBody = "$zipHash  $bundleName.zip`n$exeHash  $bundleName/vr-notifications.exe`n"
+    $sumsBody = "$zipHash  $bundleName.zip`n$exeHash  $bundleName/notipop-vr.exe`n"
     [System.IO.File]::WriteAllText($sumsPath, $sumsBody, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host ""

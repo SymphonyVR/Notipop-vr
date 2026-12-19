@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds and registers a signed sparse MSIX package for vr-notifications.exe
+    Builds and registers a signed sparse MSIX package for notipop-vr.exe
     so Windows grants Package Identity and UserNotificationListener capability.
 
 .EXAMPLE
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ExternalDir = Join-Path $RepoRoot "target\$Profile"
-$ExePath = Join-Path $ExternalDir "vr-notifications.exe"
+$ExePath = Join-Path $ExternalDir "notipop-vr.exe"
 $StageDir = Join-Path $RepoRoot "target\msix-stage"
 $MsixPath = Join-Path $RepoRoot "target\NexaVR.Notifications.msix"
 
