@@ -755,3 +755,181 @@ fn dashboard_pose_drag_triggers_zero_notification_rerenders_and_restart_reverts_
     assert!(app.presenter().connected);
     assert_eq!(app.renderer().dimensions(), (648, 204));
 }
+
+#[test]
+fn autostart_defaults_on_respects_steamvr_and_drag_submit_throttles() {
+    use vr_notifications::vr::DashboardEvent;
+
+    let now = Instant::now();
+    let sys = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let cfg = AppConfig::default().validated();
+    assert!(cfg.behavior.autostart_with_steamvr, "autostart must default ON");
+
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), now);
+    assert!(app.presenter().autostart_registered);
+    assert_eq!(app.presenter().autostart_enabled, Some(true));
+    assert_eq!(app.presenter().autostart_set_count, 0);
+
+    // Simulate user turning off auto-launch inside SteamVR's own menu, then reconnect.
+    app.presenter_mut().autostart_enabled = Some(false);
+    app.presenter_mut().simulate_quit = true;
+    app.tick(now + Duration::from_secs(3), sys);
+    app.tick(now + Duration::from_secs(6), sys);
+    assert_eq!(
+        app.presenter().autostart_enabled,
+        Some(false),
+        "reconnect must respect SteamVR-side auto-launch choice when already registered"
+    );
+
+    // Open dashboard tab and verify zero duplicate submits when idle.
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_open = now + Duration::from_secs(8);
+    app.tick(t_open, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+    app.tick(t_open + Duration::from_millis(20), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+
+    // Rapid slider drag inside <50 ms window (t_open+16, t_open+32) coalesces SetOverlayRaw uploads
+    // and flushes on the 50 ms timer deadline even while still held, then again immediately on release.
+    let dist_y = 164.0 + 2.0 * 64.0 + 24.0;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 600.0, y: dist_y });
+    let t_d0 = t_open + Duration::from_millis(16);
+    app.tick(t_d0, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1, "drag immediately after open is throttled");
+    assert!(app.next_wait_duration(t_d0) <= Duration::from_millis(50));
+
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerMove { x: 700.0, y: dist_y });
+    app.tick(t_d0 + Duration::from_millis(16), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1, "continuous drag must stay throttled at 20 Hz");
+
+    // Held drag flushes automatically once the 50 ms deadline arrives (no PointerUp yet).
+    app.tick(t_open + Duration::from_millis(52), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 2, "50 ms deadline must flush still-held drag");
+
+    // Another drag inside the next 50 ms window flushes immediately on PointerUp.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerMove { x: 640.0, y: dist_y });
+    app.tick(t_open + Duration::from_millis(68), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 2);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerUp { x: 640.0, y: dist_y });
+    app.tick(t_open + Duration::from_millis(84), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 3, "PointerUp must flush immediately");
+
+    // Toggle Autostart in Appearance tab (4th column: x=608..788, y=500..552).
+    // Note: reconnect synced SteamVR's external `false` back into config & UI automatically!
+    let t_tab = t_open + Duration::from_millis(140);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 400.0, y: 112.0 });
+    app.tick(t_tab, sys);
+    assert!(
+        !app.dashboard_state().staged.behavior.autostart_with_steamvr,
+        "UI must reflect SteamVR's external autostart=false state on reconnect"
+    );
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 690.0, y: 526.0 });
+    app.tick(t_tab + Duration::from_millis(20), sys);
+    assert!(app.dashboard_state().staged.behavior.autostart_with_steamvr);
+    assert_eq!(app.presenter().autostart_set_count, 0, "staged toggle must not apply before Apply/Save");
+
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
+    app.tick(t_tab + Duration::from_millis(40), sys);
+    assert!(app.config().behavior.autostart_with_steamvr);
+    assert_eq!(app.presenter().autostart_enabled, Some(true));
+    assert_eq!(app.presenter().autostart_set_count, 1);
+
+    // Toggling back OFF + Apply disables SteamVR autostart cleanly in one cycle.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 690.0, y: 526.0 });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
+    app.tick(t_tab + Duration::from_millis(60), sys);
+    assert!(!app.config().behavior.autostart_with_steamvr);
+    assert_eq!(app.presenter().autostart_enabled, Some(false));
+    assert_eq!(app.presenter().autostart_set_count, 2);
+
+    // Face Eyes auto-tracks X/Y/Distance and manual Pitch override disables it cleanly.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 100.0, y: 112.0 });
+    app.tick(t_tab + Duration::from_millis(80), sys);
+    assert!(app.dashboard_state().staged.overlay.face_viewer);
+    // Click Bottom-Right preset (x=800..980, y=556..602).
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 890.0, y: 579.0 });
+    app.tick(t_tab + Duration::from_millis(100), sys);
+    assert_eq!(app.dashboard_state().staged.overlay.pitch_deg, -9.0);
+    assert_eq!(app.dashboard_state().staged.overlay.yaw_deg, -16.0);
+    // Manual Pitch drag (row 3: y=164+3*64+24=380) disables face_viewer.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 700.0, y: 380.0 });
+    app.tick(t_tab + Duration::from_millis(120), sys);
+    assert!(!app.dashboard_state().staged.overlay.face_viewer);
+}
+
+#[test]
+fn dashboard_hover_emits_zero_uploads_and_disconnect_avoids_busy_spin() {
+    use vr_notifications::vr::DashboardEvent;
+
+    let now = Instant::now();
+    let sys = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut app = NotificationApp::new(AppConfig::default(), HeadlessPresenter::new_connected(), now);
+
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t0 = now + Duration::from_secs(2);
+    app.tick(t0, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+
+    // Sweeping pointer over buttons and sliders without dragging must trigger ZERO SetOverlayRaw uploads.
+    let t1 = t0 + Duration::from_millis(16);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerMove { x: 788.0, y: 660.0 }); // Apply button
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerMove { x: 920.0, y: 660.0 }); // Save button
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerLeave);
+    app.tick(t1, sys);
+    assert_eq!(
+        app.presenter().dashboard_submit_count,
+        1,
+        "hovering without dragging must not trigger SetOverlayRaw flicker"
+    );
+
+    // Silent presenter disconnect while a throttled drag submit is pending must clean up
+    // on the next tick and NOT busy-spin.
+    let dist_y = 164.0 + 2.0 * 64.0 + 24.0;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 600.0, y: dist_y });
+    let t2 = t1 + Duration::from_millis(16);
+    app.tick(t2, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+    app.presenter_mut().connected = false;
+    let t3 = t2 + Duration::from_millis(60);
+    app.tick(t3, sys);
+    assert!(!app.dashboard_renderer_allocated());
+    let disconnected_wait = app.next_wait_duration(t3);
+    assert!(
+        disconnected_wait > Duration::ZERO,
+        "disconnected presenter must not busy-spin on queued dashboard submit, got {disconnected_wait:?}"
+    );
+}

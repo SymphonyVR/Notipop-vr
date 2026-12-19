@@ -39,8 +39,8 @@ impl CardLayout {
     /// Compute proportional, VR-accessible layout metrics for `(target_w, target_h)`.
     ///
     /// Anchored to the `1024 × 320` (`3.2:1`) accessible baseline so at default physical
-    /// placement (`0.56 m` at `1.15 m`, `8.7°` tall) title glyphs span `~1.47°` and body
-    /// glyphs span `~1.14°` (passing the `>= 1.0°` comfortable VR reading threshold).
+    /// placement (`0.41 m` at `0.85 m`, `8.6°` tall) title glyphs span `~1.45°` and body
+    /// glyphs span `~1.13°` (passing the `>= 1.0°` comfortable VR reading threshold).
     /// Bounded by BOTH width and height so every valid aspect ratio (`256..=2048` x `96..=1024`)
     /// keeps all elements strictly inside `card` without overlap or out-of-bounds coordinates.
     pub fn compute(

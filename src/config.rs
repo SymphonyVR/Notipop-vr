@@ -21,11 +21,13 @@ pub struct OverlayConfig {
     pub width_px: u32,
     /// Offscreen render target height in pixels (manual baseline: 320, 3.2:1 accessible aspect).
     pub height_px: u32,
-    /// Physical overlay width in meters inside VR (default 0.56 m; ~27.3° wide x 8.7° tall at 1.15 m).
+    /// Physical overlay width in meters inside VR (default 0.41 m; ~27.0° wide x 8.6° tall at 0.85 m).
     pub physical_width_meters: f32,
     /// Headset-relative position in meters: `[+right, +up, -forward]`.
     pub position_meters: [f32; 3],
-    /// Vertical tilt toward the viewer in degrees.
+    /// Automatically orient pitch and yaw toward the HMD origin (`[0, 0, 0]`) while adjusting position.
+    pub face_viewer: bool,
+    /// Vertical tilt toward the viewer in degrees (negative tilts up toward eyes, positive tilts down).
     pub pitch_deg: f32,
     /// Horizontal yaw offset in degrees.
     pub yaw_deg: f32,
@@ -57,9 +59,10 @@ impl Default for OverlayConfig {
         Self {
             width_px: 1024,
             height_px: 320,
-            physical_width_meters: 0.56,
-            position_meters: [0.0, -0.10, -1.15],
-            pitch_deg: 5.0,
+            physical_width_meters: 0.41,
+            position_meters: [0.0, -0.08, -0.85],
+            face_viewer: true,
+            pitch_deg: -5.0,
             yaw_deg: 0.0,
             curvature: 0.15,
             opacity: 0.96,
@@ -113,7 +116,8 @@ pub struct BehaviorConfig {
     pub do_not_disturb: bool,
     /// Privacy masking mode.
     pub privacy_mode: PrivacyMode,
-    /// Optional SteamVR application auto-launch registration.
+    /// Optional SteamVR application auto-launch registration (default: enabled on first setup;
+    /// can be toggled in the SteamVR Dashboard tab or SteamVR's Startup Overlay Apps menu).
     pub autostart_with_steamvr: bool,
     /// Bounded interval for checking SteamVR runtime connectivity while idle (ms).
     pub steamvr_health_check_ms: u64,
@@ -133,7 +137,7 @@ impl Default for BehaviorConfig {
             burst_max_per_app: 5,
             do_not_disturb: false,
             privacy_mode: PrivacyMode::Off,
-            autostart_with_steamvr: false,
+            autostart_with_steamvr: true,
             steamvr_health_check_ms: 2_000,
         }
     }
@@ -187,9 +191,9 @@ impl AppConfig {
         ov.physical_width_meters = if ov.physical_width_meters.is_finite() {
             ov.physical_width_meters.clamp(0.10, 2.0)
         } else {
-            0.56
+            0.41
         };
-        for (coord, default) in ov.position_meters.iter_mut().zip([0.0, -0.10, -1.15]) {
+        for (coord, default) in ov.position_meters.iter_mut().zip([0.0, -0.08, -0.85]) {
             if !coord.is_finite() {
                 *coord = default;
             } else {
@@ -199,7 +203,7 @@ impl AppConfig {
         ov.pitch_deg = if ov.pitch_deg.is_finite() {
             ov.pitch_deg.clamp(-85.0, 85.0)
         } else {
-            5.0
+            -5.0
         };
         ov.yaw_deg = if ov.yaw_deg.is_finite() {
             ov.yaw_deg.clamp(-180.0, 180.0)

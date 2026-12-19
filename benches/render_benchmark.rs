@@ -298,11 +298,11 @@ fn main() {
         let mem_dash_active = process_memory_info();
 
         // Separate status-transition drag (Saved <-> UnappliedAndUnsaved, 4 rects across header/footer)
-        // from pure warmed steady-state single-slider drag (n=500, strictly away from default 1.15 m).
+        // from pure warmed steady-state single-slider drag (n=500, strictly away from default 0.85 m).
         let mut transition_samples = Vec::with_capacity(60);
         for i in 0..60u32 {
-            // Alternate between default x=450 (1.15 m -> Saved) and x=650 (UnappliedAndUnsaved).
-            let x = if i % 2 == 0 { 650.0 } else { 450.0 };
+            // Alternate between default x=384 (0.85 m -> Saved) and x=650 (UnappliedAndUnsaved).
+            let x = if i % 2 == 0 { 650.0 } else { 384.0 };
             let _ = state.handle_event(DashboardEvent::PointerDown { x, y: 316.0 });
             let t0 = Instant::now();
             let bytes = dash.render(&state, &cfg, &cfg, res);

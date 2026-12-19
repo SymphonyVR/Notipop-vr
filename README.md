@@ -11,8 +11,8 @@ Notifications appear smoothly in your field of view, stay readable without distr
 - **Event-driven, zero-idle overhead:** Subscribes to Windows `UserNotificationListener` events instead of polling. Performs **0 renders** and **0 texture uploads** while idle or displaying a static card; SteamVR handles head-tracking and fade opacity (`SetOverlayAlpha`).
 - **CPU-only NexaEngine Embedded rendering:** Rasterizes offscreen rounded-card RGBA8 overlays without creating a DX11/Vulkan/WGPU device, keeping VRAM usage at **0 B** in-process and private RAM around **10–16 MiB**.
 - **VR-accessible typography & optics:**
-  - `3.2:1` card layout (`0.56 m` wide at `1.15 m`, `5°` pitch, `0.15` curvature) with `~1.47°` title and `~1.14°` body angular height (above the `≥1.0°` comfortable VR legibility threshold) and WCAG AAA (`>13:1`) dark-slate contrast.
-  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `648×204` / `0.50 MiB` on Pico Neo 3 Pro), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
+  - `3.2:1` card layout (`0.41 m` wide at `0.85 m`, `-5°` pitch, `0.15` curvature) with `~1.45°` title and `~1.13°` body angular height (above the `≥1.0°` comfortable VR legibility threshold) and WCAG AAA (`>13:1`) dark-slate contrast.
+  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `640×200` / `0.49 MiB` on Pico Neo 3 Pro), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
   - **AVX2 `fearless_simd` CPU CAS sharpening:** Zero-allocation, branchless, edge-clamped 5-tap Q5 sharpening (`155.7 µs` at `648×204`, `6.48×` faster than scalar) with strict `[min, max]` neighbor clamping for zero ringing halos.
 - **Zero-ceremony Windows Package Identity:** Automatically registers a sparse package identity on first launch (Windows Developer Mode, no certificates or UAC prompt required) and cleanly removes it with `--unregister-identity`.
 - **Bounded, privacy-first notification core:**
@@ -70,7 +70,7 @@ Optional preview without a headset:
 | `--probe-windows` | Verify Windows Package Identity, WinRT listener access, and sanitized logo diagnostics |
 | `--probe-steamvr` | Connect to SteamVR and display a sample rendered overlay card |
 | `--dry-run` | Run live Windows listener against a headless presenter (no SteamVR) |
-| `--register-steamvr-autostart` | Register SteamVR application manifest (`packaging/steamvr/vr-notifications.vrmanifest`) for auto-launch |
+| `--register-steamvr-autostart` | Generate `%LOCALAPPDATA%\vr-notifications\steamvr\vr-notifications.vrmanifest` for the running executable and enable SteamVR auto-launch |
 | `--unregister-steamvr-autostart` | Disable SteamVR auto-launch |
 | `--unregister-identity` | Remove the auto-registered Windows sparse Package Identity |
 | `-h`, `--help` | Show CLI usage |
@@ -87,8 +87,8 @@ Generate a starter configuration file with:
 
 Key sections in `AppConfig` ([src/config.rs](src/config.rs)):
 
-- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.56`), `position_meters` (`[0.0, -0.10, -1.15]`), `pitch_deg` (`5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
-- **`behavior`:** `display_duration_ms` (`5000`), `max_visible` (`1`), `max_pending` (`16`), `max_cached_icons` (`64`), `max_body_bytes` (`4096`), `max_title_bytes` (`256`), `dedup_window_ms` (`3000`), `burst_window_ms` (`10000`), `burst_max_per_app` (`5`), `do_not_disturb` (`false`), `privacy_mode` (`Off` | `HideBody` | `HideTitleAndBody`), `autostart_with_steamvr` (`false`), `steamvr_health_check_ms` (`2000`).
+- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.41`), `position_meters` (`[0.0, -0.08, -0.85]`), `face_viewer` (`true`), `pitch_deg` (`-5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
+- **`behavior`:** `display_duration_ms` (`5000`), `max_visible` (`1`), `max_pending` (`16`), `max_cached_icons` (`64`), `max_body_bytes` (`4096`), `max_title_bytes` (`256`), `dedup_window_ms` (`3000`), `burst_window_ms` (`10000`), `burst_max_per_app` (`5`), `do_not_disturb` (`false`), `privacy_mode` (`Off` | `HideBody` | `HideTitleAndBody`), `autostart_with_steamvr` (`true`), `steamvr_health_check_ms` (`2000`).
 - **`filter`:** Case-insensitive per-application allowlist and blocklist rules.
 
 ---

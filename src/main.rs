@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(feature = "steamvr")]
+use std::time::Duration;
+use std::time::{Instant, SystemTime};
 
 use vr_notifications::app::NotificationApp;
 use vr_notifications::config::AppConfig;
@@ -458,15 +460,13 @@ fn run_set_autostart(config: &AppConfig, enable: bool) -> Result<(), String> {
         overlay
             .try_connect(&config.overlay)
             .map_err(|e| e.to_string())?;
-        let manifest = PathBuf::from("packaging/steamvr/vr-notifications.vrmanifest");
         overlay
-            .set_autostart_manifest(&manifest, enable)
+            .set_autostart_enabled_impl(enable)
             .map_err(|e| e.to_string())?;
         overlay.shutdown();
         println!(
-            "SteamVR autostart {} for {}",
-            if enable { "enabled" } else { "disabled" },
-            manifest.display()
+            "SteamVR autostart {} for current executable",
+            if enable { "enabled" } else { "disabled" }
         );
         Ok(())
     }
@@ -503,6 +503,11 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     let stop = install_shutdown_signal(tx.clone());
     let mut app = NotificationApp::new(config, presenter, Instant::now());
     app.set_config_path(config_path);
+    if stop.load(Ordering::Acquire) {
+        app.shutdown();
+        println!("VR Notification System shut down cleanly.");
+        return Ok(());
+    }
 
     #[cfg(target_os = "windows")]
     let _listener = vr_notifications::platform::windows::WindowsNotificationListener::start(
@@ -516,6 +521,12 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     {
         let _ = tx;
         return Err("OS notification listener is currently implemented for Windows only".to_owned());
+    }
+
+    if stop.load(Ordering::Acquire) {
+        app.shutdown();
+        println!("VR Notification System shut down cleanly.");
+        return Ok(());
     }
 
     println!("VR Notification System running (event-driven, idle CPU <0.1%). Press Ctrl+C to exit.");
@@ -540,8 +551,12 @@ fn install_shutdown_signal(wake_tx: mpsc::SyncSender<PlatformEvent>) -> Arc<Atom
         use windows::core::BOOL;
 
         unsafe extern "system" fn console_handler(_ctrl_type: u32) -> BOOL {
-            if let Some(flag) = SHUTDOWN_FLAG.get() {
-                flag.store(true, Ordering::Release);
+            if let Some(flag) = SHUTDOWN_FLAG.get()
+                && flag.swap(true, Ordering::AcqRel)
+            {
+                // Second Ctrl+C / Close while already shutting down: let Windows
+                // terminate immediately instead of hanging on a blocked OS/VR call.
+                return BOOL(0);
             }
             if let Some(tx) = SHUTDOWN_WAKE.get() {
                 // Non-blocking wakeup ensures `recv_timeout` exits immediately on Ctrl+C / Close.
@@ -551,7 +566,7 @@ fn install_shutdown_signal(wake_tx: mpsc::SyncSender<PlatformEvent>) -> Arc<Atom
         }
 
         // SAFETY: `console_handler` has the exact `PHANDLER_ROUTINE` ABI and uses only
-        // lock-free atomic store + non-blocking `SyncSender::try_send`.
+        // lock-free atomic swap + non-blocking `SyncSender::try_send`.
         unsafe {
             let _ = SetConsoleCtrlHandler(Some(console_handler), true);
         }

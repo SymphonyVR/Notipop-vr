@@ -1,30 +1,31 @@
 # VR Notification System — Known Limitations
 
-## 1. Windows Package Identity (Automatic on First Launch)
+## 1. Windows Package Identity (Developer Mode Tested Only)
 
-WinRT `UserNotificationListener` requires Windows Package Identity. `vr-notifications.exe` handles this **automatically on first launch** (and automatically updates it if you move the executable):
+WinRT `UserNotificationListener` requires Windows Package Identity. `vr-notifications.exe` registers this **automatically on first launch** (and refreshes it if you move the executable):
 
-- When launched without Package Identity, it writes the embedded `AppxManifest.xml` + minimal assets into `%LOCALAPPDATA%\vr-notifications\identity\`, registers the sparse package via WinRT `PackageManager::RegisterPackageByUriAsync` (`DeveloperMode = true`, zero certificates, zero admin/UAC, zero `makeappx`/`signtool`), and relaunches itself once so Windows attaches Package Identity immediately.
+- On launch without Package Identity, it writes the embedded `AppxManifest.xml` + minimal assets into `%LOCALAPPDATA%\vr-notifications\identity\`, calls WinRT `PackageManager::RegisterPackageByUriAsync` (`DeveloperMode = true`, zero certificates, zero admin/UAC, zero `makeappx`/`signtool`), and relaunches itself once so Windows attaches Package Identity.
 - Prerequisite: Windows **Developer Mode** enabled (`Settings -> System -> For developers -> Developer Mode`).
 - To remove the registered identity later, run `vr-notifications.exe --unregister-identity`.
-- For non-Developer-Mode distribution machines, `packaging/windows/register-sparse-package.ps1` remains available to pack and sign a `.msix` sparse package.
+- **Untested non-Developer-Mode path:** Only the Developer Mode automatic flow has been tested end-to-end. Distributing to standard machines with Developer Mode disabled requires packing and code-signing a sparse `.msix` package (`makeappx` + `signtool` with a trusted certificate); `packaging/windows/register-sparse-package.ps1` is an unverified starter script and not a tested deployment pipeline.
 
-## 2. NexaEngine Embedded Interim Integration
+## 2. NexaEngine Embedded Integration & Architecture
 
-Because `NexaEngine` source code was intentionally kept unmodified while R4 stabilization completes:
+- **Temporary vendored crates:** Until NexaEngine is published publicly, the minimal crates (`nexa-render-core`, `nexa-render-cpu`, `nexa-font`) and the OFL-1.1 `NotoSansJP-VariableFont_wght.ttf` font are vendored verbatim under `vendor/nexa-engine/`.
+- **Modular recommendation:** `NexaEngine Embedded` is intentionally modular — use `nexa-render-core` plus the backend that fits your resource budget. For this utility, **`nexa-render-cpu` is the recommended default** because it avoids owning a dedicated GPU device/swapchain and stays minimal in RAM (`15.94 MiB` `PrivateUsage` idle / `24.75 MiB` `PrivateUsage` with the dashboard open, `PeakCommit = 24.95 MiB`, measured on `i7-8750H`, Windows release). A GPU backend should only replace it if it proves similarly minimal RAM overhead (for example, to unlock `SetOverlayTexture` cleanly); `nexa-render-cpu` remains a first-class option.
+- **Why `winit` and `softbuffer` are currently pulled in:** `nexa-render-cpu` serves *both* NexaEngine's desktop window presentation path (`CpuSurfaceTarget` over `winit::window::Window` + `softbuffer`) and headless offscreen rendering (`render_frame_with_background`). Those desktop dependencies are not yet gated behind an optional Cargo feature, even though `vr-notifications` never creates a window, event loop, or `softbuffer` surface.
+- **Why rendering uses `0x00RRGGBB` + RGBA8 swizzle:** `softbuffer` targets opaque desktop windows and uses a `0x00RRGGBB` RGB word layout without alpha. Because `vr-notifications` presents transparent rounded overlays to SteamVR instead of a desktop window, `src/ui/render.rs::swizzle_rounded_rgba8` and `src/ui/dashboard.rs::swizzle_dashboard_damage_rects` convert the interior words to RGBA8 with rounded alpha corners. Once `nexa-render-cpu` adds a native transparent offscreen RGBA8 target, this conversion pass can be removed.
+- **Text wrapping/clipping:** `nexa-render-cpu::ProvisionalTextRect` shapes unbounded single lines without box clipping; `src/ui/layout.rs` enforces conservative visual-cell wrapping and ellipsis truncation. Pathological all-wide-ASCII strings (e.g., 40 consecutive `'W'` characters) may slightly exceed the heuristic cell budget until exact box width clipping/wrapping lands upstream.
 
-- `vr-notifications` currently links `nexa-render-core` and `nexa-render-cpu` directly rather than a dedicated `nexa-embedded` facade crate.
-- `nexa-render-cpu` currently pulls `winit` and `softbuffer` as Cargo dependencies (even though `vr-notifications` never creates a window, event loop, or softbuffer surface).
-- `nexa-render-cpu` composites into an opaque `0x00RRGGBB` word buffer; transparent rounded-card alpha masking and anti-aliased rim borders are applied in `src/ui/render.rs::swizzle_rounded_rgba8` with zero halos. When NexaEngine R4 exposes native transparent offscreen RGBA8 targets, this pass can be simplified directly.
-- `nexa-render-cpu::ProvisionalTextRect` currently shapes unbounded single lines without box clipping; `src/ui/layout.rs` enforces conservative visual-cell wrapping and ellipsis truncation. Pathological all-wide-ASCII strings (e.g., 40 consecutive `'W'` characters) may still slightly exceed the heuristic cell budget until `nexa-render-cpu` exposes exact box width clipping/wrapping.
+## 3. SteamVR OpenVR Build, Flicker & Runtime Notes
 
-## 3. SteamVR OpenVR Build & Runtime Notes
+- **Build setup:** `openvr_sys 2.1.4` compiles OpenVR's C++ stub via CMake. `.cargo/config.toml` sets `CMAKE_GENERATOR = "NMake Makefiles"` (avoiding CMake vs. newer Visual Studio generator mismatches), and `[profile.dev.package.openvr_sys] opt-level = 2` links MSVC's release CRT (`/MD`) cleanly in both debug and release builds.
+- **Dashboard `SetOverlayRaw` redraw flicker:** OpenVR's `IVROverlay::SetOverlayRaw` uploads raw pixels (`2.81 MiB` for the `1024×720` dashboard tab) over IPC asynchronously and can visibly flicker when called rapidly on a live visible overlay. `vr-notifications` skips empty-damage uploads and coalesces continuous slider drags (including an initial `PointerDown` inside `50 ms` of the prior upload) to `20 Hz` (`50 ms`, flushing via deadline or immediately on release/click/tab switch). The permanent fix for high-frequency redraws is Valve-recommended native GPU texture submission (`SetOverlayTexture`, e.g., via a small D3D11 shared texture — not yet added because it requires extra `windows` crate features).
+- **Alpha mode:** `OverlayConfig.premultiplied_alpha` defaults to `false` (straight RGBA8) and propagates to `IVROverlay::SetOverlayFlag(VROverlayFlags_IsPremultiplied, ...)`; toggle to `true` in `vr-notifications.ron` if testing premultiplied compositor blending on specific headsets.
+- **SteamVR autostart:** Enabled by default on first SteamVR registration (`autostart_with_steamvr: true`) using a generated manifest under `%LOCALAPPDATA%\vr-notifications\steamvr\vr-notifications.vrmanifest` pointing to the running executable. Once registered, changes you make in SteamVR's own Startup Overlay Apps menu are synced back into the Settings tab and respected across restarts unless you explicitly toggle **Autostart** (or click **Defaults**) and click **Apply** / **Save**.
 
-- `openvr_sys 2.1.4` compiles OpenVR's C++ stub via CMake. `.cargo/config.toml` sets `CMAKE_GENERATOR = "NMake Makefiles"` (avoiding CMake 3.31 vs Visual Studio 18 2026 generator mismatches), and `[profile.dev.package.openvr_sys] opt-level = 2` ensures MSVC links against the release CRT (`/MD`) cleanly in both debug and release builds.
-- CPU `SetOverlayRaw` submission is used initially to avoid owning a dedicated GPU device/context; if live HMD testing shows any compositor latency regression, native GPU texture submission (`SetOverlayTexture`) can be benchmarked in a follow-up phase.
-- `OverlayConfig.premultiplied_alpha` defaults to `false` (straight RGBA8) and propagates to `IVROverlay::SetOverlayFlag(VROverlayFlags_IsPremultiplied, ...)`; toggle to `true` in `vr-notifications.ron` if testing premultiplied compositor blending on specific headsets.
+## 4. Platform Scope & Future Roadmap
 
-## 4. Platform Scope
-
-- Windows (`UserNotificationListener`) is implemented first; Linux D-Bus notification capture and future NexaEngine VR Edition integration are deferred per the development plan.
-- No interactive dashboard, controller input, reply actions, or persistent notification history are included in this initial release.
+- **Windows first:** `UserNotificationListener` is implemented; Linux D-Bus notification capture is deferred.
+- **What a future NexaEngine VR Edition would add:** Reusable OpenVR/OpenXR session and overlay lifecycle management, shared GPU texture interop (`SetOverlayTexture` / swapchain management without every app writing raw FFI), spatial transform/curvature/anchor helpers, and dashboard input routing — leaving `vr-notifications` responsible only for OS notifications, filtering, and UI layout.
+- **Intentionally out of scope for v1:** Notification reply/action buttons, persistent notification history across restarts (privacy-first default: notifications live only in bounded memory), and a separate desktop settings GUI window (configuration lives in the SteamVR Dashboard tab and `vr-notifications.ron`).

@@ -87,6 +87,19 @@ pub trait VrPresenter {
     fn set_visible_in_dashboard(&mut self, _visible: bool) -> Result<(), VrError> {
         Ok(())
     }
+    /// Register the standalone executable's SteamVR manifest on connect and apply `default_enable`
+    /// only when not yet registered (so subsequent SteamVR-side changes are respected).
+    fn ensure_autostart_registered(&mut self, _default_enable: bool) -> Result<(), VrError> {
+        Ok(())
+    }
+    /// Explicitly enable or disable SteamVR auto-launch for this executable.
+    fn set_autostart_enabled(&mut self, _enable: bool) -> Result<(), VrError> {
+        Ok(())
+    }
+    /// Query actual SteamVR auto-launch state when installed and connected.
+    fn is_autostart_enabled(&self) -> Option<bool> {
+        None
+    }
     fn shutdown(&mut self);
 }
 
@@ -115,6 +128,9 @@ pub struct HeadlessPresenter {
     pub last_dashboard_dimensions: (u32, u32),
     pub last_dashboard_payload_bytes: usize,
     pub visible_in_dashboard: bool,
+    pub autostart_registered: bool,
+    pub autostart_enabled: Option<bool>,
+    pub autostart_set_count: u64,
 }
 
 impl HeadlessPresenter {
@@ -266,6 +282,31 @@ impl VrPresenter for HeadlessPresenter {
         Ok(())
     }
 
+    fn ensure_autostart_registered(&mut self, default_enable: bool) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        if !self.autostart_registered {
+            self.autostart_registered = true;
+            self.autostart_enabled = Some(default_enable);
+        }
+        Ok(())
+    }
+
+    fn set_autostart_enabled(&mut self, enable: bool) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.autostart_registered = true;
+        self.autostart_enabled = Some(enable);
+        self.autostart_set_count += 1;
+        Ok(())
+    }
+
+    fn is_autostart_enabled(&self) -> Option<bool> {
+        self.connected.then_some(self.autostart_enabled).flatten()
+    }
+
     fn shutdown(&mut self) {
         self.connected = false;
         self.visible = false;
@@ -273,6 +314,26 @@ impl VrPresenter for HeadlessPresenter {
         self.dashboard_tab_active = false;
         self.visible_in_dashboard = false;
     }
+}
+
+/// Compute `(pitch_deg, yaw_deg)` so an overlay at `position_meters` faces the HMD origin
+/// (`[0, 0, 0]`) squarely in OpenVR coordinates (`+X` right, `+Y` up, `-Z` forward).
+pub fn look_at_eye_angles(position_meters: [f32; 3]) -> (f32, f32) {
+    let [x, y, z] = position_meters;
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return (0.0, 0.0);
+    }
+    let horiz = (x * x + z * z).sqrt();
+    if horiz < 0.05 {
+        return (0.0, 0.0);
+    }
+    // `headset_relative_matrix` has front normal `[sin(yaw)*cos(pitch), -sin(pitch), cos(yaw)*cos(pitch)]`.
+    // Matching `to_eye = [-x, -y, -z]` gives `yaw = atan2(-x, -z)` and `pitch = atan2(y, horiz)`.
+    let yaw = (-x).atan2(-z).to_degrees().clamp(-85.0, 85.0);
+    let pitch = y.atan2(horiz).to_degrees().clamp(-85.0, 85.0);
+    // Canonicalize IEEE `-0.0` to `+0.0` so formatted angles never display `"-0°"`
+    // or trigger spurious bit-exact dirty redraws on centered `x = 0.0` drags.
+    (pitch.round() + 0.0, yaw.round() + 0.0)
 }
 
 /// Compute a 3×4 row-major OpenVR transform matrix for a headset-relative overlay.
@@ -319,7 +380,7 @@ pub fn compute_hmd_matched_resolution(
     let phys_w = if config.physical_width_meters.is_finite() {
         config.physical_width_meters.clamp(0.10, 2.0)
     } else {
-        0.56
+        0.41
     };
     let oversample = if config.ppd_oversample.is_finite() {
         config.ppd_oversample.clamp(1.0, 2.0)
@@ -368,8 +429,43 @@ mod tests {
         assert_eq!(h % 4, 0);
         assert!((512..=1280).contains(&w));
         assert!((160..=512).contains(&h));
-        // 2560 * ((0.56 / 1.154) / 2.30) * 1.20 ≈ 648 px wide x 204 px tall.
+        // 2560 * ((0.41 / 0.854) / 2.30) * 1.20 ≈ 640 px wide x 200 px tall.
         assert!((620..=680).contains(&w), "unexpected width {w}");
         assert!((192..=216).contains(&h), "unexpected height {h}");
+    }
+
+    #[test]
+    fn default_and_preset_orientations_face_the_viewer() {
+        let cases: &[(&str, [f32; 3], f32, f32)] = &[
+            ("default", [0.0, -0.08, -0.85], -5.0, 0.0),
+            ("top", [0.0, 0.18, -0.85], 12.0, 0.0),
+            ("center", [0.0, 0.0, -0.85], 0.0, 0.0),
+            ("bottom", [0.0, -0.14, -0.85], -9.0, 0.0),
+            ("bottom-left", [-0.26, -0.14, -0.90], -9.0, 16.0),
+            ("bottom-right", [0.26, -0.14, -0.90], -9.0, -16.0),
+        ];
+        for &(name, pos, pitch, yaw) in cases {
+            let m = headset_relative_matrix(pos, pitch, yaw);
+            let nx = m[0][2];
+            let ny = m[1][2];
+            let nz = m[2][2];
+            let len = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+            let to_eye = [-pos[0] / len, -pos[1] / len, -pos[2] / len];
+            let dot = nx * to_eye[0] + ny * to_eye[1] + nz * to_eye[2];
+            assert!(
+                dot > 0.999,
+                "preset {name} does not face the HMD (dot={dot:.5}, normal=[{nx:.3},{ny:.3},{nz:.3}], to_eye={to_eye:?})"
+            );
+
+            // Also verify `look_at_eye_angles` produces an eye-facing normal directly.
+            let (ap, ay) = look_at_eye_angles(pos);
+            assert_ne!(ap.to_bits(), (-0.0_f32).to_bits(), "preset {name} pitch emitted -0.0");
+            assert_ne!(ay.to_bits(), (-0.0_f32).to_bits(), "preset {name} yaw emitted -0.0");
+            let am = headset_relative_matrix(pos, ap, ay);
+            let adot = am[0][2] * to_eye[0] + am[1][2] * to_eye[1] + am[2][2] * to_eye[2];
+            assert!(adot > 0.999, "look_at_eye_angles({pos:?}) -> ({ap}, {ay}) dot={adot:.5}");
+        }
+        assert_eq!(look_at_eye_angles([0.0, 0.5, 0.0]), (0.0, 0.0));
+        assert_eq!(look_at_eye_angles([f32::NAN, 0.0, -1.0]), (0.0, 0.0));
     }
 }

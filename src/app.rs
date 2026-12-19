@@ -17,6 +17,11 @@ use crate::ui::{
 };
 use crate::vr::{DashboardEvent, VrPresenter, VrRuntimeStatus};
 
+/// Cap continuous slider-drag `IVROverlay::SetOverlayRaw` uploads at 20 Hz so SteamVR's
+/// compositor IPC is not saturated (which causes visible redraw flicker on raw CPU overlays).
+/// Discrete actions (tab switch, click, `PointerUp`, Apply/Save/Revert) flush immediately.
+const MIN_DASHBOARD_RAW_SUBMIT_INTERVAL: Duration = Duration::from_millis(50);
+
 /// End-to-end event-driven VR notification controller parameterized statically over `P: VrPresenter`.
 pub struct NotificationApp<P: VrPresenter> {
     config: AppConfig,
@@ -33,6 +38,8 @@ pub struct NotificationApp<P: VrPresenter> {
     /// Lazily allocated ONLY while the SteamVR Dashboard tab is focused (0 B when inactive).
     dashboard_renderer: Option<DashboardRenderer>,
     dashboard_events: Vec<DashboardEvent>,
+    last_dashboard_submit: Option<Instant>,
+    dashboard_submit_pending: bool,
     /// Lazily cached preview notification & badge icon (reserved key, dropped on tab exit).
     preview_cache: Option<(Notification, AppIcon)>,
     preview_card_visible: bool,
@@ -44,7 +51,7 @@ pub struct NotificationApp<P: VrPresenter> {
 
 impl<P: VrPresenter> NotificationApp<P> {
     pub fn new(config: AppConfig, mut presenter: P, now: Instant) -> Self {
-        let config = config.validated();
+        let mut config = config.validated();
         let filter = NotificationFilter::new(config.filter.clone(), &config.behavior);
         let queue = NotificationQueue::new(&config.behavior);
         let icons = IconCache::new(config.behavior.max_cached_icons);
@@ -53,6 +60,16 @@ impl<P: VrPresenter> NotificationApp<P> {
         // Connect first so `EmbeddedNotificationRenderer` allocates ONCE at the HMD-matched
         // resolution when SteamVR is already running (avoiding a wasted startup buffer).
         let connected = presenter.try_connect(&config.overlay).unwrap_or(false);
+        if connected {
+            if let Err(err) =
+                presenter.ensure_autostart_registered(config.behavior.autostart_with_steamvr)
+            {
+                eprintln!("warning: SteamVR autostart registration failed: {err}");
+            }
+            if let Some(actual) = presenter.is_autostart_enabled() {
+                config.behavior.autostart_with_steamvr = actual;
+            }
+        }
         scheduler.record_health_check(now, connected);
 
         let renderer = if connected
@@ -81,6 +98,8 @@ impl<P: VrPresenter> NotificationApp<P> {
             dashboard_state,
             dashboard_renderer: None,
             dashboard_events: Vec::with_capacity(64),
+            last_dashboard_submit: None,
+            dashboard_submit_pending: false,
             preview_cache: None,
             preview_card_visible: false,
             preview_renderer_dirty: false,
@@ -283,14 +302,21 @@ impl<P: VrPresenter> NotificationApp<P> {
     /// Performs zero renders and zero texture uploads when idle or while a card is static.
     pub fn tick(&mut self, now: Instant, now_system: SystemTime) {
         // 1. Bounded SteamVR runtime health / reconnect check.
-        let health_due = self.scheduler.health_check_due(now);
-        if health_due {
+        // If a presenter silently dropped while the dashboard tab was open, tear down
+        // dashboard state once without double-advancing reconnect backoff.
+        let mut health_due = self.scheduler.health_check_due(now);
+        if !self.presenter.is_connected() && self.dashboard_state.active {
+            self.handle_presenter_disconnect(now);
+            health_due = false;
+        } else if health_due {
             self.check_vr_health(now, now_system);
         }
 
         // 1b. Adaptive SteamVR Dashboard settings tab lifecycle (0 B RAM when inactive).
         if self.presenter.is_connected()
-            && (health_due || self.scheduler.dashboard_poll_due(now))
+            && (health_due
+                || self.scheduler.dashboard_poll_due(now)
+                || self.dashboard_submit_due(now))
         {
             self.sync_dashboard(now, now_system);
         }
@@ -322,8 +348,27 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     /// Exact timeout to pass into `mpsc::Receiver::recv_timeout`.
     pub fn next_wait_duration(&self, now: Instant) -> Duration {
-        let deadline = self.scheduler.next_deadline(self.queue.next_deadline());
+        let mut deadline = self.scheduler.next_deadline(self.queue.next_deadline());
+        if self.presenter.is_connected()
+            && self.dashboard_state.active
+            && self.dashboard_submit_pending
+            && let Some(last) = self.last_dashboard_submit
+        {
+            let flush_at = last + MIN_DASHBOARD_RAW_SUBMIT_INTERVAL;
+            if flush_at < deadline {
+                deadline = flush_at;
+            }
+        }
         deadline.saturating_duration_since(now)
+    }
+
+    fn dashboard_submit_due(&self, now: Instant) -> bool {
+        self.presenter.is_connected()
+            && self.dashboard_state.active
+            && self.dashboard_submit_pending
+            && self
+                .last_dashboard_submit
+                .is_none_or(|last| now.duration_since(last) >= MIN_DASHBOARD_RAW_SUBMIT_INTERVAL)
     }
 
     /// Run the reactive event loop until `stop` becomes `true` or the event channel closes.
@@ -365,6 +410,8 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     pub fn shutdown(&mut self) {
         self.dashboard_renderer = None;
+        self.last_dashboard_submit = None;
+        self.dashboard_submit_pending = false;
         self.preview_cache = None;
         self.renderer.evict_icon("nexavr.notifications.preview");
         self.dashboard_state.on_leave_tab();
@@ -492,6 +539,21 @@ impl<P: VrPresenter> NotificationApp<P> {
         self.dashboard_events.clear();
 
         self.dashboard_state.on_enter_tab();
+        // Sync displayed autostart state from SteamVR if the user has no unapplied autostart edit.
+        // Only sync `saved_config` when there is no unsaved applied autostart diff so `AppliedNotSaved`
+        // status is never silently masked.
+        if self.dashboard_state.staged.behavior.autostart_with_steamvr
+            == self.config.behavior.autostart_with_steamvr
+            && let Some(actual) = self.presenter.is_autostart_enabled()
+        {
+            if self.saved_config.behavior.autostart_with_steamvr
+                == self.config.behavior.autostart_with_steamvr
+            {
+                self.saved_config.behavior.autostart_with_steamvr = actual;
+            }
+            self.config.behavior.autostart_with_steamvr = actual;
+            self.dashboard_state.staged.behavior.autostart_with_steamvr = actual;
+        }
         self.dashboard_renderer = Some(DashboardRenderer::new());
         let _ = self.presenter.set_visible_in_dashboard(true);
 
@@ -516,16 +578,18 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     fn leave_dashboard_mode(&mut self, _now: Instant, _now_system: SystemTime) {
         // Explicit Apply/Save design: ZERO disk writes when closing/switching away!
-        // Drain any stale events left on the dashboard queue.
+        // Clear dashboard texture and drain any stale events left on the dashboard queue.
+        self.presenter.clear_dashboard_texture();
         self.presenter
             .poll_dashboard_events(&mut self.dashboard_events);
         self.dashboard_events.clear();
 
         self.dashboard_state.on_leave_tab();
         self.dashboard_renderer = None;
+        self.last_dashboard_submit = None;
+        self.dashboard_submit_pending = false;
         self.preview_cache = None;
         self.renderer.evict_icon("nexavr.notifications.preview");
-        self.presenter.clear_dashboard_texture();
         let _ = self.presenter.set_visible_in_dashboard(false);
 
         // Revert live overlay transform & renderer ONCE back to `active` so unapplied `staged`
@@ -552,6 +616,9 @@ impl<P: VrPresenter> NotificationApp<P> {
         self.presenter
             .poll_dashboard_events(&mut self.dashboard_events);
         if self.dashboard_events.is_empty() {
+            if self.dashboard_submit_due(now) {
+                self.render_and_submit_dashboard(now);
+            }
             return;
         }
 
@@ -586,12 +653,12 @@ impl<P: VrPresenter> NotificationApp<P> {
                 should_render_dashboard = true;
             }
             if act.apply_requested || act.save_requested {
-                self.apply_staged_config(now);
+                let autostart_ok = self.apply_staged_config(now);
                 if act.save_requested {
                     match self.config.save(&self.config_path) {
                         Ok(()) => {
                             self.saved_config = self.config.clone();
-                            self.dashboard_state.last_save_error = false;
+                            self.dashboard_state.last_save_error = !autostart_ok;
                         }
                         Err(err) => {
                             eprintln!(
@@ -601,6 +668,8 @@ impl<P: VrPresenter> NotificationApp<P> {
                             self.dashboard_state.last_save_error = true;
                         }
                     }
+                } else if !autostart_ok {
+                    self.dashboard_state.last_save_error = true;
                 }
                 should_render_dashboard = true;
             }
@@ -659,13 +728,35 @@ impl<P: VrPresenter> NotificationApp<P> {
             }
         }
 
-        if should_render_dashboard {
-            self.render_and_submit_dashboard(now);
+        if should_render_dashboard || self.dashboard_submit_pending {
+            let is_dragging = self.dashboard_state.dragging().is_some();
+            let throttled = is_dragging
+                && self.last_dashboard_submit.is_some_and(|last| {
+                    now.duration_since(last) < MIN_DASHBOARD_RAW_SUBMIT_INTERVAL
+                });
+            if throttled {
+                self.dashboard_submit_pending = true;
+            } else {
+                self.render_and_submit_dashboard(now);
+            }
         }
     }
 
-    fn apply_staged_config(&mut self, _now: Instant) {
+    fn apply_staged_config(&mut self, _now: Instant) -> bool {
+        let prev_autostart = self.config.behavior.autostart_with_steamvr;
         self.config = self.dashboard_state.staged.clone().validated();
+        let mut autostart_ok = true;
+        if self.config.behavior.autostart_with_steamvr != prev_autostart
+            && let Err(err) = self
+                .presenter
+                .set_autostart_enabled(self.config.behavior.autostart_with_steamvr)
+        {
+            eprintln!("warning: failed to update SteamVR autostart: {err}");
+            if self.presenter.is_connected() {
+                self.config.behavior.autostart_with_steamvr = prev_autostart;
+                autostart_ok = false;
+            }
+        }
         self.dashboard_state.staged = self.config.clone();
         self.filter
             .update_config(self.config.filter.clone(), &self.config.behavior);
@@ -682,9 +773,11 @@ impl<P: VrPresenter> NotificationApp<P> {
         if self.queue.active().is_some() {
             self.overlay_dirty = true;
         }
+        autostart_ok
     }
 
     fn render_and_submit_dashboard(&mut self, now: Instant) {
+        self.dashboard_submit_pending = false;
         let Some(ref mut dash) = self.dashboard_renderer else {
             return;
         };
@@ -697,19 +790,23 @@ impl<P: VrPresenter> NotificationApp<P> {
         } else {
             (staged_ov.width_px, staged_ov.height_px)
         };
-        let rgba = dash.render(
+        let Some(rgba) = dash.render_if_dirty(
             &self.dashboard_state,
             &self.config,
             &self.saved_config,
             target_res,
-        );
+        ) else {
+            return;
+        };
         if self
             .presenter
             .submit_dashboard_rgba8(DASHBOARD_WIDTH, DASHBOARD_HEIGHT, rgba)
             .is_err()
         {
             self.handle_presenter_disconnect(now);
+            return;
         }
+        self.last_dashboard_submit = Some(now);
     }
 
     fn show_preview_card(&mut self, now: Instant, now_system: SystemTime) {
@@ -757,6 +854,24 @@ impl<P: VrPresenter> NotificationApp<P> {
             match self.presenter.try_connect(&self.config.overlay) {
                 Ok(true) => {
                     self.reconnect_count += 1;
+                    if let Err(err) = self
+                        .presenter
+                        .ensure_autostart_registered(self.config.behavior.autostart_with_steamvr)
+                    {
+                        eprintln!("warning: SteamVR autostart registration failed: {err}");
+                    }
+                    if self.dashboard_state.staged.behavior.autostart_with_steamvr
+                        == self.config.behavior.autostart_with_steamvr
+                        && let Some(actual) = self.presenter.is_autostart_enabled()
+                    {
+                        if self.saved_config.behavior.autostart_with_steamvr
+                            == self.config.behavior.autostart_with_steamvr
+                        {
+                            self.saved_config.behavior.autostart_with_steamvr = actual;
+                        }
+                        self.config.behavior.autostart_with_steamvr = actual;
+                        self.dashboard_state.staged.behavior.autostart_with_steamvr = actual;
+                    }
                     self.scheduler.record_health_check(now, true);
                     self.sync_renderer_to_hmd();
                     if self.queue.active().is_some() {
@@ -772,6 +887,8 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     fn handle_presenter_disconnect(&mut self, now: Instant) {
         self.dashboard_renderer = None;
+        self.last_dashboard_submit = None;
+        self.dashboard_submit_pending = false;
         self.preview_cache = None;
         self.renderer.evict_icon("nexavr.notifications.preview");
         self.dashboard_state.on_leave_tab();

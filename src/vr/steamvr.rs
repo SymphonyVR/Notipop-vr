@@ -68,40 +68,133 @@ impl SteamVrOverlay {
         unsafe { sys::VR_IsHmdPresent() }
     }
 
-    /// Register or toggle optional SteamVR auto-launch for `manifest_path`.
-    pub fn set_autostart_manifest(&self, manifest_path: &Path, enable: bool) -> Result<(), VrError> {
+    /// Generate (or atomically refresh) a standalone SteamVR `.vrmanifest` pointing to `current_exe()`.
+    fn write_autostart_manifest_for_current_exe() -> Result<std::path::PathBuf, VrError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| VrError::OverlayError(format!("failed to locate current exe: {e}")))?;
+        let base_dir = std::env::var_os("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| exe.parent().map(std::path::Path::to_path_buf))
+            .ok_or_else(|| VrError::OverlayError("cannot resolve SteamVR manifest directory".into()))?;
+        let manifest_dir = base_dir.join("vr-notifications").join("steamvr");
+        std::fs::create_dir_all(&manifest_dir).map_err(|e| {
+            VrError::OverlayError(format!("failed to create SteamVR manifest dir: {e}"))
+        })?;
+        let manifest_path = manifest_dir.join("vr-notifications.vrmanifest");
+        let exe_clean = clean_windows_path(&exe)?;
+        let exe_json = json_escape(&exe_clean);
+        let contents = format!(
+            "{{\n  \"source\": \"builtin\",\n  \"applications\": [\n    {{\n      \"app_key\": \"nexavr.notifications.overlay\",\n      \"launch_type\": \"binary\",\n      \"binary_path_windows\": \"{exe_json}\",\n      \"is_dashboard_overlay\": true,\n      \"strings\": {{\n        \"en_us\": {{\n          \"name\": \"VR Notifications\",\n          \"description\": \"Lightweight OS notification forwarder powered by NexaEngine Embedded\"\n        }}\n      }}\n    }}\n  ]\n}}\n"
+        );
+        // Skip disk write when the manifest on disk already matches verbatim.
+        if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(contents.as_str()) {
+            let tmp_path = manifest_dir.join(format!(
+                "vr-notifications.vrmanifest.{}.tmp",
+                std::process::id()
+            ));
+            let write_res = (|| -> std::io::Result<()> {
+                use std::io::Write as _;
+                let mut f = std::fs::File::create(&tmp_path)?;
+                f.write_all(contents.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                std::fs::rename(&tmp_path, &manifest_path)?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(VrError::OverlayError(format!(
+                    "failed to write SteamVR manifest atomically: {err}"
+                )));
+            }
+        }
+        Ok(manifest_path)
+    }
+
+    fn require_applications_tbl(&self) -> Result<&sys::VR_IVRApplications_FnTable, VrError> {
         if !self.initialized || self.applications.is_null() {
             return Err(VrError::RuntimeNotRunning(
-                "SteamVR is not connected; cannot update autostart manifest".into(),
+                "SteamVR IVRApplications interface unavailable".into(),
             ));
         }
-        let abs = std::fs::canonicalize(manifest_path)
-            .unwrap_or_else(|_| manifest_path.to_path_buf());
-        let raw = abs.to_string_lossy();
-        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        // SAFETY: `self.applications` was returned non-null by `VR_GetGenericInterface`
+        // and remains valid while `self.initialized` is true.
+        Ok(unsafe { &*self.applications })
+    }
+
+    fn add_application_manifest(&self, manifest_path: &Path) -> Result<(), VrError> {
+        let abs = std::fs::canonicalize(manifest_path).map_err(|e| {
+            VrError::OverlayError(format!("failed to canonicalize manifest path: {e}"))
+        })?;
+        let clean = clean_windows_path(&abs)?;
         let c_path = CString::new(clean)
             .map_err(|_| VrError::OverlayError("manifest path contains interior NUL".into()))?;
+        let apps = self.require_applications_tbl()?;
+        let add_fn = apps.AddApplicationManifest.ok_or_else(|| {
+            VrError::OverlayError("IVRApplications::AddApplicationManifest missing in fn table".into())
+        })?;
+        // SAFETY: `apps` is valid while connected and `c_path` is NUL-terminated.
+        let err = unsafe { add_fn(c_path.as_ptr() as *mut c_char, false) };
+        if err != sys::EVRApplicationError_VRApplicationError_None {
+            return Err(VrError::OverlayError(format!(
+                "AddApplicationManifest failed (code {err})"
+            )));
+        }
+        Ok(())
+    }
 
-        // SAFETY: `self.applications` was returned non-null by `VR_GetGenericInterface`
-        // while the OpenVR session is active.
+    /// Ensure the standalone executable's manifest is registered with SteamVR.
+    /// Sets `SetApplicationAutoLaunch(default_enable)` only on first registration so
+    /// subsequent changes made by the user in SteamVR's own Startup Overlay Apps menu are respected.
+    pub fn ensure_autostart_registered_impl(&self, default_enable: bool) -> Result<(), VrError> {
+        let apps = self.require_applications_tbl()?;
+        let installed_fn = apps.IsApplicationInstalled.ok_or_else(|| {
+            VrError::OverlayError("IVRApplications::IsApplicationInstalled missing in fn table".into())
+        })?;
+        let manifest_path = Self::write_autostart_manifest_for_current_exe()?;
+        // SAFETY: `apps` is valid while connected and `APP_KEY` is a static C string.
+        let already_installed = unsafe { installed_fn(APP_KEY.as_ptr() as *mut c_char) };
+        if !already_installed {
+            self.set_autostart_manifest(&manifest_path, default_enable)?;
+        } else {
+            self.add_application_manifest(&manifest_path)?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly register the standalone manifest and set SteamVR auto-launch on or off.
+    pub fn set_autostart_enabled_impl(&self, enable: bool) -> Result<(), VrError> {
+        let _ = self.require_applications_tbl()?;
+        let manifest_path = Self::write_autostart_manifest_for_current_exe()?;
+        self.set_autostart_manifest(&manifest_path, enable)
+    }
+
+    /// Query SteamVR's actual `GetApplicationAutoLaunch` state when installed and connected.
+    pub fn is_autostart_enabled_impl(&self) -> Option<bool> {
+        let apps = self.require_applications_tbl().ok()?;
+        let installed_fn = apps.IsApplicationInstalled?;
+        let get_fn = apps.GetApplicationAutoLaunch?;
+        // SAFETY: `apps` is valid while connected and `APP_KEY` is a static C string.
         unsafe {
-            let apps = &*self.applications;
-            if let Some(add_fn) = apps.AddApplicationManifest {
-                let err = add_fn(c_path.as_ptr() as *mut c_char, false);
-                if err != sys::EVRApplicationError_VRApplicationError_None {
-                    return Err(VrError::OverlayError(format!(
-                        "AddApplicationManifest failed (code {err})"
-                    )));
-                }
-            }
-            if let Some(auto_fn) = apps.SetApplicationAutoLaunch {
-                let err = auto_fn(APP_KEY.as_ptr() as *mut c_char, enable);
-                if err != sys::EVRApplicationError_VRApplicationError_None {
-                    return Err(VrError::OverlayError(format!(
-                        "SetApplicationAutoLaunch failed (code {err})"
-                    )));
-                }
-            }
+            installed_fn(APP_KEY.as_ptr() as *mut c_char)
+                .then(|| get_fn(APP_KEY.as_ptr() as *mut c_char))
+        }
+    }
+
+    /// Register or toggle optional SteamVR auto-launch for `manifest_path`.
+    pub fn set_autostart_manifest(&self, manifest_path: &Path, enable: bool) -> Result<(), VrError> {
+        self.add_application_manifest(manifest_path)?;
+        let apps = self.require_applications_tbl()?;
+        let auto_fn = apps.SetApplicationAutoLaunch.ok_or_else(|| {
+            VrError::OverlayError("IVRApplications::SetApplicationAutoLaunch missing in fn table".into())
+        })?;
+        // SAFETY: `apps` is valid while connected and `APP_KEY` is a static C string.
+        let err = unsafe { auto_fn(APP_KEY.as_ptr() as *mut c_char, enable) };
+        if err != sys::EVRApplicationError_VRApplicationError_None {
+            return Err(VrError::OverlayError(format!(
+                "SetApplicationAutoLaunch failed (code {err})"
+            )));
         }
         Ok(())
     }
@@ -574,6 +667,7 @@ impl VrPresenter for SteamVrOverlay {
         if width == 0 || height == 0 || rgba.len() != expected {
             return Err(VrError::InvalidPayload("dashboard RGBA8 slice length mismatch"));
         }
+
         // SAFETY: `rgba` matches `width * height * 4` and OpenVR reads synchronously.
         let err = unsafe {
             let ov = &*self.overlay;
@@ -627,6 +721,18 @@ impl VrPresenter for SteamVrOverlay {
             )));
         }
         Ok(())
+    }
+
+    fn ensure_autostart_registered(&mut self, default_enable: bool) -> Result<(), VrError> {
+        self.ensure_autostart_registered_impl(default_enable)
+    }
+
+    fn set_autostart_enabled(&mut self, enable: bool) -> Result<(), VrError> {
+        self.set_autostart_enabled_impl(enable)
+    }
+
+    fn is_autostart_enabled(&self) -> Option<bool> {
+        self.is_autostart_enabled_impl()
     }
 
     fn shutdown(&mut self) {
@@ -741,6 +847,45 @@ impl SteamVrOverlay {
     }
 }
 
+/// Convert an OS path to clean UTF-8, stripping Windows verbatim prefixes (`\\?\UNC\` -> `\\`,
+/// `\\?\` -> ``) and rejecting non-UTF-8 paths instead of silently replacing surrogates.
+fn clean_windows_path(path: &Path) -> Result<String, VrError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| VrError::OverlayError("path contains non-UTF-8 characters".into()))?;
+    Ok(clean_windows_path_str(raw))
+}
+
+fn clean_windows_path_str(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Escape a Windows path or string for safe JSON emission without pulling in `serde_json`.
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate a crisp 128x128 RGBA8 taskbar icon (dark rounded slate tile + notification bell badge).
 fn build_dashboard_thumbnail_rgba8() -> Vec<u8> {
     const SIZE: usize = 128;
@@ -821,5 +966,31 @@ fn init_error_string(err: sys::EVRInitError) -> String {
         } else {
             CStr::from_ptr(ptr).to_string_lossy().into_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::{clean_windows_path_str, json_escape};
+
+    #[test]
+    fn clean_windows_path_handles_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            clean_windows_path_str(r"\\?\C:\Games\vr-notifications.exe"),
+            r"C:\Games\vr-notifications.exe"
+        );
+        assert_eq!(
+            clean_windows_path_str(r"\\?\UNC\server\share\vr-notifications.exe"),
+            r"\\server\share\vr-notifications.exe"
+        );
+        assert_eq!(clean_windows_path_str(r"C:\normal.exe"), r"C:\normal.exe");
+    }
+
+    #[test]
+    fn json_escape_escapes_backslashes_quotes_and_control_chars() {
+        assert_eq!(
+            json_escape("C:\\a\"b\nc\rd\te\u{0007}"),
+            "C:\\\\a\\\"b\\nc\\rd\\te\\u0007"
+        );
     }
 }

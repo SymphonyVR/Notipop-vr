@@ -132,21 +132,24 @@ pub enum ControlId {
     SliderPitch,
     SliderYaw,
     SliderGuiWidth,
-    // Placement quick anchor presets (4)
+    // Placement quick anchor presets (5)
     PresetTop,
     PresetCenter,
     PresetBottom,
     PresetBottomLeft,
+    PresetBottomRight,
     // Appearance sliders (5)
     SliderTextScale,
     SliderOpacity,
     SliderCurvature,
     SliderSharpness,
     SliderDuration,
-    // Appearance toggles (3)
+    // Appearance toggles (5)
     ToggleAutoPpd,
     ToggleDnd,
     TogglePrivacy,
+    ToggleAutostart,
+    ToggleFaceViewer,
     // Persistent footer buttons (5)
     FooterPreview,
     FooterRevert,
@@ -176,7 +179,7 @@ struct ButtonSpec {
 }
 
 const MAX_SLIDER_ROWS: usize = 6;
-const MAX_SUB_BUTTONS: usize = 4;
+const MAX_SUB_BUTTONS: usize = 5;
 
 // Header tabs (y = 88..136).
 const TAB_PLACEMENT_BTN: ButtonSpec = ButtonSpec {
@@ -221,26 +224,31 @@ const PLACEMENT_SLIDERS: [SliderSpec; 6] = [
     slider_row(5, ControlId::SliderGuiWidth, "GUI Width", 0.25, 1.20, 0.01),
 ];
 
-const PLACEMENT_PRESETS: [ButtonSpec; 4] = [
+const PLACEMENT_PRESETS: [ButtonSpec; 5] = [
     ButtonSpec {
         id: ControlId::PresetTop,
         label: "Top",
-        rect: PixelRect { x: 44, y: 556, w: 224, h: 46 },
+        rect: PixelRect { x: 44, y: 556, w: 176, h: 46 },
     },
     ButtonSpec {
         id: ControlId::PresetCenter,
         label: "Center",
-        rect: PixelRect { x: 282, y: 556, w: 224, h: 46 },
+        rect: PixelRect { x: 232, y: 556, w: 176, h: 46 },
     },
     ButtonSpec {
         id: ControlId::PresetBottom,
         label: "Bottom",
-        rect: PixelRect { x: 520, y: 556, w: 224, h: 46 },
+        rect: PixelRect { x: 420, y: 556, w: 176, h: 46 },
     },
     ButtonSpec {
         id: ControlId::PresetBottomLeft,
         label: "Bottom-Left",
-        rect: PixelRect { x: 758, y: 556, w: 222, h: 46 },
+        rect: PixelRect { x: 608, y: 556, w: 180, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::PresetBottomRight,
+        label: "Bottom-Right",
+        rect: PixelRect { x: 800, y: 556, w: 180, h: 46 },
     },
 ];
 
@@ -252,21 +260,31 @@ const APPEARANCE_SLIDERS: [SliderSpec; 5] = [
     slider_row(4, ControlId::SliderDuration, "Display Duration", 2.0, 15.0, 0.5),
 ];
 
-const APPEARANCE_TOGGLES: [ButtonSpec; 3] = [
+const APPEARANCE_TOGGLES: [ButtonSpec; 5] = [
     ButtonSpec {
         id: ControlId::ToggleAutoPpd,
-        label: "Auto HMD PPD: ON",
-        rect: PixelRect { x: 44, y: 500, w: 296, h: 52 },
+        label: "Auto PPD: ON",
+        rect: PixelRect { x: 44, y: 500, w: 176, h: 52 },
     },
     ButtonSpec {
         id: ControlId::ToggleDnd,
-        label: "Do Not Disturb: OFF",
-        rect: PixelRect { x: 364, y: 500, w: 296, h: 52 },
+        label: "DND: OFF",
+        rect: PixelRect { x: 232, y: 500, w: 176, h: 52 },
     },
     ButtonSpec {
         id: ControlId::TogglePrivacy,
         label: "Privacy: Off",
-        rect: PixelRect { x: 684, y: 500, w: 296, h: 52 },
+        rect: PixelRect { x: 420, y: 500, w: 176, h: 52 },
+    },
+    ButtonSpec {
+        id: ControlId::ToggleAutostart,
+        label: "Autostart: ON",
+        rect: PixelRect { x: 608, y: 500, w: 180, h: 52 },
+    },
+    ButtonSpec {
+        id: ControlId::ToggleFaceViewer,
+        label: "Face Eyes: ON",
+        rect: PixelRect { x: 800, y: 500, w: 180, h: 52 },
     },
 ];
 
@@ -414,9 +432,6 @@ impl DashboardState {
                 self.on_leave_tab();
             }
             DashboardEvent::PointerLeave => {
-                if self.hovered.take().is_some() {
-                    self.needs_render = true;
-                }
                 if self.dragging.take().is_some() {
                     if self.hmd_resize_dirty {
                         self.hmd_resize_dirty = false;
@@ -427,15 +442,12 @@ impl DashboardState {
                     self.needs_render = true;
                 }
             }
-            DashboardEvent::PointerMove { x, y } => {
+            DashboardEvent::PointerMove { x, .. } => {
+                // Intentionally skip hover-only redraws: SteamVR's `SetOverlayRaw` clears
+                // the single dashboard texture for ~50 ms on every upload, and SteamVR
+                // already renders its own laser cursor dot on the panel.
                 if let Some(drag_id) = self.dragging {
                     self.apply_slider_drag(drag_id, x, &mut action);
-                } else {
-                    let hit = self.hit_test(x, y);
-                    if hit != self.hovered {
-                        self.hovered = hit;
-                        self.needs_render = true;
-                    }
                 }
             }
             DashboardEvent::PointerDown { x, y } => {
@@ -450,10 +462,6 @@ impl DashboardState {
                     self.needs_render = true;
                 }
                 let hit = self.hit_test(x, y);
-                if hit != self.hovered {
-                    self.hovered = hit;
-                    self.needs_render = true;
-                }
                 if let Some(id) = hit {
                     if is_slider(id) {
                         self.dragging = Some(id);
@@ -464,7 +472,7 @@ impl DashboardState {
                     }
                 }
             }
-            DashboardEvent::PointerUp { x, y } => {
+            DashboardEvent::PointerUp { .. } => {
                 if self.dragging.take().is_some() {
                     if self.hmd_resize_dirty {
                         self.hmd_resize_dirty = false;
@@ -472,7 +480,6 @@ impl DashboardState {
                             action.hmd_resize_pending = true;
                         }
                     }
-                    self.hovered = self.hit_test(x, y);
                     self.needs_render = true;
                 }
             }
@@ -550,13 +557,28 @@ impl DashboardState {
         self.needs_render = true;
 
         match id {
-            ControlId::SliderPitch | ControlId::SliderYaw | ControlId::SliderCurvature => {
+            ControlId::SliderPitch | ControlId::SliderYaw => {
+                // Manual tilt/yaw override turns off auto-face so it never fights the user.
+                self.staged.overlay.face_viewer = false;
+                action.preview_xform_changed = true;
+            }
+            ControlId::SliderCurvature => {
                 action.preview_xform_changed = true;
             }
             ControlId::SliderPosX
             | ControlId::SliderPosY
-            | ControlId::SliderDistance
-            | ControlId::SliderGuiWidth => {
+            | ControlId::SliderDistance => {
+                if self.staged.overlay.face_viewer {
+                    let (p, y) = crate::vr::look_at_eye_angles(self.staged.overlay.position_meters);
+                    self.staged.overlay.pitch_deg = p;
+                    self.staged.overlay.yaw_deg = y;
+                }
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    self.hmd_resize_dirty = true;
+                }
+            }
+            ControlId::SliderGuiWidth => {
                 action.preview_xform_changed = true;
                 if self.staged.overlay.auto_match_hmd_ppd {
                     self.hmd_resize_dirty = true;
@@ -591,8 +613,8 @@ impl DashboardState {
                 }
             }
             ControlId::PresetTop => {
-                self.staged.overlay.position_meters = [0.0, 0.24, -1.15];
-                self.staged.overlay.pitch_deg = -10.0;
+                self.staged.overlay.position_meters = [0.0, 0.18, -0.85];
+                self.staged.overlay.pitch_deg = 12.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
                 self.needs_render = true;
@@ -602,7 +624,7 @@ impl DashboardState {
                 }
             }
             ControlId::PresetCenter => {
-                self.staged.overlay.position_meters = [0.0, 0.0, -1.15];
+                self.staged.overlay.position_meters = [0.0, 0.0, -0.85];
                 self.staged.overlay.pitch_deg = 0.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
@@ -613,8 +635,8 @@ impl DashboardState {
                 }
             }
             ControlId::PresetBottom => {
-                self.staged.overlay.position_meters = [0.0, -0.18, -1.15];
-                self.staged.overlay.pitch_deg = 8.0;
+                self.staged.overlay.position_meters = [0.0, -0.14, -0.85];
+                self.staged.overlay.pitch_deg = -9.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
                 self.needs_render = true;
@@ -624,9 +646,20 @@ impl DashboardState {
                 }
             }
             ControlId::PresetBottomLeft => {
-                self.staged.overlay.position_meters = [-0.34, -0.20, -1.20];
-                self.staged.overlay.pitch_deg = 8.0;
+                self.staged.overlay.position_meters = [-0.26, -0.14, -0.90];
+                self.staged.overlay.pitch_deg = -9.0;
                 self.staged.overlay.yaw_deg = 16.0;
+                self.last_save_error = false;
+                self.needs_render = true;
+                action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    action.hmd_resize_pending = true;
+                }
+            }
+            ControlId::PresetBottomRight => {
+                self.staged.overlay.position_meters = [0.26, -0.14, -0.90];
+                self.staged.overlay.pitch_deg = -9.0;
+                self.staged.overlay.yaw_deg = -16.0;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -655,6 +688,23 @@ impl DashboardState {
                 self.last_save_error = false;
                 self.needs_render = true;
             }
+            ControlId::ToggleAutostart => {
+                self.staged.behavior.autostart_with_steamvr =
+                    !self.staged.behavior.autostart_with_steamvr;
+                self.last_save_error = false;
+                self.needs_render = true;
+            }
+            ControlId::ToggleFaceViewer => {
+                self.staged.overlay.face_viewer = !self.staged.overlay.face_viewer;
+                if self.staged.overlay.face_viewer {
+                    let (p, y) = crate::vr::look_at_eye_angles(self.staged.overlay.position_meters);
+                    self.staged.overlay.pitch_deg = p;
+                    self.staged.overlay.yaw_deg = y;
+                    action.preview_xform_changed = true;
+                }
+                self.last_save_error = false;
+                self.needs_render = true;
+            }
             ControlId::FooterPreview => {
                 self.preview_enabled = !self.preview_enabled;
                 self.needs_render = true;
@@ -671,6 +721,8 @@ impl DashboardState {
                 self.staged.behavior.display_duration_ms = defaults.behavior.display_duration_ms;
                 self.staged.behavior.do_not_disturb = defaults.behavior.do_not_disturb;
                 self.staged.behavior.privacy_mode = defaults.behavior.privacy_mode;
+                self.staged.behavior.autostart_with_steamvr =
+                    defaults.behavior.autostart_with_steamvr;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -811,6 +863,7 @@ pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
         && eq_f(ao.position_meters[0], bo.position_meters[0])
         && eq_f(ao.position_meters[1], bo.position_meters[1])
         && eq_f(ao.position_meters[2], bo.position_meters[2])
+        && ao.face_viewer == bo.face_viewer
         && eq_f(ao.pitch_deg, bo.pitch_deg)
         && eq_f(ao.yaw_deg, bo.yaw_deg)
         && eq_f(ao.curvature, bo.curvature)
@@ -826,6 +879,7 @@ pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
         && a.behavior.display_duration_ms == b.behavior.display_duration_ms
         && a.behavior.do_not_disturb == b.behavior.do_not_disturb
         && a.behavior.privacy_mode == b.behavior.privacy_mode
+        && a.behavior.autostart_with_steamvr == b.behavior.autostart_with_steamvr
 }
 
 /// Snapshot of the last rendered dashboard UI state so subsequent reactive updates compute
@@ -841,6 +895,8 @@ struct DashboardSnapshot {
     auto_ppd: bool,
     dnd: bool,
     privacy: PrivacyMode,
+    autostart: bool,
+    face_viewer: bool,
     preview_enabled: bool,
     unapplied: bool,
     unsaved: bool,
@@ -860,6 +916,8 @@ impl Default for DashboardSnapshot {
             auto_ppd: true,
             dnd: false,
             privacy: PrivacyMode::Off,
+            autostart: true,
+            face_viewer: true,
             preview_enabled: true,
             unapplied: false,
             unsaved: false,
@@ -1079,7 +1137,7 @@ impl DashboardRenderer {
             run
         });
 
-        // Sub-buttons (4 preset buttons on Placement tab, 3 toggle buttons on Appearance tab).
+        // Sub-buttons (5 preset buttons on Placement tab, 5 toggle buttons on Appearance tab).
         let sub_btn_nodes = std::array::from_fn(|_| {
             world.create_node(spatial_from_rect(PixelRect { x: 0, y: 0, w: 100, h: 44 }, false))
         });
@@ -1093,7 +1151,7 @@ impl DashboardRenderer {
                 TextInstance {
                     run,
                     style: TextStyle {
-                        font_size: 19.0,
+                        font_size: 18.0,
                         color: TEXT_PRIMARY,
                         alignment: TextAlign::Center,
                     },
@@ -1176,6 +1234,30 @@ impl DashboardRenderer {
         saved: &AppConfig,
         target_res: (u32, u32),
     ) -> &[u8] {
+        let _ = self.render_inner(state, active, saved, target_res);
+        &self.rgba_out
+    }
+
+    /// Render only if at least one control visually changed; returns `None` when no
+    /// upload is needed (eliminating redundant OpenVR `SetOverlayRaw` calls).
+    pub fn render_if_dirty(
+        &mut self,
+        state: &DashboardState,
+        active: &AppConfig,
+        saved: &AppConfig,
+        target_res: (u32, u32),
+    ) -> Option<&[u8]> {
+        self.render_inner(state, active, saved, target_res)
+            .then_some(&self.rgba_out)
+    }
+
+    fn render_inner(
+        &mut self,
+        state: &DashboardState,
+        active: &AppConfig,
+        saved: &AppConfig,
+        target_res: (u32, u32),
+    ) -> bool {
         let status = state.status(active, saved);
         let unapplied = !configs_match(&state.staged, active);
         let unsaved = !configs_match(&state.staged, saved) || !configs_match(active, saved);
@@ -1184,6 +1266,8 @@ impl DashboardRenderer {
         let auto_ppd = state.staged.overlay.auto_match_hmd_ppd;
         let dnd = state.staged.behavior.do_not_disturb;
         let privacy = state.staged.behavior.privacy_mode;
+        let autostart = state.staged.behavior.autostart_with_steamvr;
+        let face_viewer = state.staged.overlay.face_viewer;
         let sliders: &[SliderSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_SLIDERS,
             DashboardTab::Appearance => &APPEARANCE_SLIDERS,
@@ -1406,12 +1490,16 @@ impl DashboardRenderer {
                     ControlId::ToggleAutoPpd => auto_ppd,
                     ControlId::ToggleDnd => dnd,
                     ControlId::TogglePrivacy => privacy != PrivacyMode::Off,
+                    ControlId::ToggleAutostart => autostart,
+                    ControlId::ToggleFaceViewer => face_viewer,
                     _ => false,
                 };
                 let state_changed = match spec.id {
                     ControlId::ToggleAutoPpd => auto_ppd != self.prev.auto_ppd,
                     ControlId::ToggleDnd => dnd != self.prev.dnd,
                     ControlId::TogglePrivacy => privacy != self.prev.privacy,
+                    ControlId::ToggleAutostart => autostart != self.prev.autostart,
+                    ControlId::ToggleFaceViewer => face_viewer != self.prev.face_viewer,
                     _ => false,
                 };
                 if !full_frame && now_hov == prev_hov && !state_changed {
@@ -1530,7 +1618,7 @@ impl DashboardRenderer {
 
         // Fast no-op exit if nothing visually changed since last render.
         if !full_frame && self.damage.is_empty() {
-            return &self.rgba_out;
+            return false;
         }
 
         if full_frame {
@@ -1570,13 +1658,15 @@ impl DashboardRenderer {
             auto_ppd,
             dnd,
             privacy,
+            autostart,
+            face_viewer,
             preview_enabled: state.preview_enabled,
             unapplied,
             unsaved,
             save_error: state.last_save_error,
             slider_vals,
         };
-        &self.rgba_out
+        true
     }
 
     pub fn save_preview_png(&self, path: &Path) -> Result<(), String> {
@@ -1595,23 +1685,37 @@ fn dynamic_button_label<'a>(spec: &'a ButtonSpec, state: &DashboardState) -> &'a
     match spec.id {
         ControlId::ToggleAutoPpd => {
             if state.staged.overlay.auto_match_hmd_ppd {
-                "Auto HMD PPD: ON"
+                "Auto PPD: ON"
             } else {
-                "Auto HMD PPD: OFF"
+                "Auto PPD: OFF"
             }
         }
         ControlId::ToggleDnd => {
             if state.staged.behavior.do_not_disturb {
-                "Do Not Disturb: ON"
+                "DND: ON"
             } else {
-                "Do Not Disturb: OFF"
+                "DND: OFF"
             }
         }
         ControlId::TogglePrivacy => match state.staged.behavior.privacy_mode {
             PrivacyMode::Off => "Privacy: Off",
-            PrivacyMode::HideBody => "Privacy: Hide Body",
-            PrivacyMode::HideTitleAndBody => "Privacy: Hide All",
+            PrivacyMode::HideBody => "Privacy: Body",
+            PrivacyMode::HideTitleAndBody => "Privacy: All",
         },
+        ControlId::ToggleAutostart => {
+            if state.staged.behavior.autostart_with_steamvr {
+                "Autostart: ON"
+            } else {
+                "Autostart: OFF"
+            }
+        }
+        ControlId::ToggleFaceViewer => {
+            if state.staged.overlay.face_viewer {
+                "Face Eyes: ON"
+            } else {
+                "Face Eyes: OFF"
+            }
+        }
         _ => spec.label,
     }
 }
@@ -1953,18 +2057,19 @@ mod tests {
         assert!(!a_nan.preview_xform_changed);
         assert_eq!(state.staged.overlay.position_meters[2], before_z);
 
-        // Clicking an already-hovered, already-selected tab emits zero renders.
+        // Hovering across tabs/buttons/sliders emits zero renders (no SetOverlayRaw flicker).
         let _ = state.handle_event(DashboardEvent::PointerUp { x: mid_x, y: mid_y });
+        let _ = state.take_needs_render();
         let tab_x = TAB_PLACEMENT_BTN.rect.x as f32 + 10.0;
         let tab_y = TAB_PLACEMENT_BTN.rect.y as f32 + 10.0;
-        let _ = state.handle_event(DashboardEvent::PointerMove { x: tab_x, y: tab_y });
-        let _ = state.take_needs_render();
+        let a_hover = state.handle_event(DashboardEvent::PointerMove { x: tab_x, y: tab_y });
+        assert!(!a_hover.should_render_dashboard, "hover-only PointerMove must not trigger redraw");
         let a_tab = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
         assert!(!a_tab.should_render_dashboard);
 
-        // Snapping back to exact default 1.15 m and 0.56 m matches AppConfig::default() cleanly.
-        assert_eq!(snap_value(1.15, 0.50, 3.00, 0.05), 1.15);
-        assert_eq!(snap_value(0.56, 0.25, 1.20, 0.01), 0.56);
+        // Snapping back to exact default 0.85 m and 0.41 m matches AppConfig::default() cleanly.
+        assert_eq!(snap_value(0.85, 0.50, 3.00, 0.05), 0.85);
+        assert_eq!(snap_value(0.41, 0.25, 1.20, 0.01), 0.41);
 
         // PointerLeave with auto_match_hmd_ppd == false must NOT emit hmd_resize_pending.
         state.staged.overlay.auto_match_hmd_ppd = false;
@@ -2050,11 +2155,11 @@ mod tests {
         assert_parity(&mut inc, &state, &active, &saved, res, "slider row 5");
         let _ = state.handle_event(DashboardEvent::PointerUp { x: 600.0, y: row5_y });
 
-        // 4. Footer hover & AppliedNotSaved / SaveFailed status transitions.
+        // 4. Slider release thumb shrink & AppliedNotSaved / SaveFailed status transitions.
         let apply_x = FOOTER_BUTTONS[3].rect.x as f32 + 20.0;
         let apply_y = FOOTER_BUTTONS[3].rect.y as f32 + 20.0;
         let _ = state.handle_event(DashboardEvent::PointerMove { x: apply_x, y: apply_y });
-        assert_parity(&mut inc, &state, &active, &saved, res, "footer Apply hover");
+        assert_parity(&mut inc, &state, &active, &saved, res, "post-PointerUp release");
         active = state.staged.clone();
         assert_parity(&mut inc, &state, &active, &saved, res, "AppliedNotSaved");
         state.last_save_error = true;
@@ -2065,7 +2170,7 @@ mod tests {
         assert_parity(&mut inc, &state, &active, &saved, (2048, 1024), "subtitle 2048x1024");
         assert_parity(&mut inc, &state, &active, &saved, (256, 96), "subtitle 256x96");
 
-        // 6. Switch to Appearance tab and toggle Auto PPD, DND, Privacy.
+        // 6. Switch to Appearance tab and toggle Auto PPD, DND, Privacy, Autostart, Face Eyes.
         let tab_x = TAB_APPEARANCE_BTN.rect.x as f32 + 20.0;
         let tab_y = TAB_APPEARANCE_BTN.rect.y as f32 + 20.0;
         let _ = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
@@ -2076,6 +2181,24 @@ mod tests {
             let _ = state.handle_event(DashboardEvent::PointerDown { x: bx, y: by });
             assert_parity(&mut inc, &state, &active, &saved, res, btn.label);
         }
+        assert!(inc.render_if_dirty(&state, &active, &saved, res).is_none());
+
+        // Manual Yaw pointer drag disables face_viewer; Defaults restores both autostart & face_viewer.
+        let mut s2 = DashboardState::new(&saved);
+        s2.on_enter_tab();
+        let yaw_y = PLACEMENT_SLIDERS[4].track_rect.y as f32 + 6.0;
+        let _ = s2.handle_event(DashboardEvent::PointerDown { x: 640.0, y: yaw_y });
+        assert!(!s2.staged.overlay.face_viewer, "manual Yaw drag must disable face_viewer");
+        assert!(!configs_match(&saved, &s2.staged));
+        let _ = s2.handle_event(DashboardEvent::PointerUp { x: 640.0, y: yaw_y });
+        s2.staged.behavior.autostart_with_steamvr = false;
+        assert!(!configs_match(&saved, &s2.staged));
+        let _ = s2.handle_event(DashboardEvent::PointerDown {
+            x: FOOTER_BUTTONS[2].rect.x as f32 + 10.0,
+            y: FOOTER_BUTTONS[2].rect.y as f32 + 10.0,
+        });
+        assert!(s2.staged.behavior.autostart_with_steamvr);
+        assert!(s2.staged.overlay.face_viewer);
     }
 
     #[test]
