@@ -68,6 +68,19 @@ impl SteamVrOverlay {
         unsafe { sys::VR_IsHmdPresent() }
     }
 
+    /// Check whether `vrserver.exe` is already running so calling `VR_InitInternal` with
+    /// `VRApplication_Overlay` never auto-launches SteamVR while it is closed.
+    pub fn is_vrserver_running() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            is_windows_process_running("vrserver.exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    }
+
     /// Generate (or atomically refresh) a standalone SteamVR `.vrmanifest` pointing to `current_exe()`.
     fn write_autostart_manifest_for_current_exe() -> Result<std::path::PathBuf, VrError> {
         let exe = std::env::current_exe()
@@ -264,6 +277,11 @@ impl VrPresenter for SteamVrOverlay {
         }
         if !Self::is_runtime_installed() {
             return Err(VrError::RuntimeNotInstalled);
+        }
+        if !Self::is_vrserver_running() {
+            return Err(VrError::RuntimeNotRunning(
+                "vrserver.exe is not running".into(),
+            ));
         }
 
         let mut err: sys::EVRInitError = sys::EVRInitError_VRInitError_None;
@@ -955,6 +973,67 @@ fn build_dashboard_thumbnail_rgba8() -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_process_running(target_exe: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    let mut pids = vec![0u32; 1024];
+    let bytes_returned = loop {
+        let mut needed: u32 = 0;
+        let byte_len = (pids.len() * std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `pids` is a valid writable slice of `u32` and `needed` is valid.
+        let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), byte_len, &mut needed) };
+        if ok.is_err() {
+            return false;
+        }
+        if needed < byte_len || pids.len() >= 16384 {
+            break needed as usize;
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+
+    let count = bytes_returned / std::mem::size_of::<u32>();
+    let mut name_buf = [0u16; 512];
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        // SAFETY: `OpenProcess` returns a handle we unconditionally close before continuing.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            continue;
+        };
+        let mut len = name_buf.len() as u32;
+        // SAFETY: `handle` is open and `name_buf` has capacity `len` UTF-16 code units.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        // SAFETY: `handle` was opened above and is never used after this call.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok.is_ok() && len > 0 {
+            let full = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+            if base.eq_ignore_ascii_case(target_exe) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn init_error_string(err: sys::EVRInitError) -> String {
