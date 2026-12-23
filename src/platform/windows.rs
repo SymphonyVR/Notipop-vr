@@ -19,7 +19,7 @@ use windows::UI::Notifications::{
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PWSTR, w};
 
 use crate::config::ListenerBackendMode;
 use crate::notification::{AppIcon, Notification, NotificationId, PermissionState, sanitize_single_line};
@@ -33,13 +33,15 @@ use crate::platform::{
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 const SPARSE_PACKAGE_NAME: &str = "NexaVR.Notifications";
 const SPARSE_PACKAGE_PUBLISHER: &str = "CN=NexaVRDev";
+/// Deterministic Windows AppX publisher ID suffix for `CN=NexaVRDev`.
+const SPARSE_PACKAGE_PUBLISHER_ID: &str = "__c42bes79dgp6p";
 const EMBEDDED_APPX_MANIFEST: &str =
     include_str!("../../packaging/windows/AppxManifest.xml");
 
 /// Check whether Windows Developer Mode is currently enabled via the standard registry toggle
 /// (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock\AllowDevelopmentWithoutDevLicense`).
 ///
-/// Read-only, zero side effects, and requires zero admin elevation.
+/// Read-only, zero heap allocations, zero side effects, and requires zero admin elevation.
 pub fn is_developer_mode_enabled() -> bool {
     // Win64 predefined HKEY values are sign-extended 32-bit values (`((HKEY)(ULONG_PTR)((LONG)0x80000002))`).
     const HKEY_LOCAL_MACHINE: *mut std::ffi::c_void =
@@ -60,16 +62,11 @@ pub fn is_developer_mode_enabled() -> bool {
         ) -> i32;
     }
 
-    let subkey: Vec<u16> =
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\0"
-            .encode_utf16()
-            .collect();
-    let value_name: Vec<u16> = "AllowDevelopmentWithoutDevLicense\0"
-        .encode_utf16()
-        .collect();
+    let subkey = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock");
+    let value_name = w!("AllowDevelopmentWithoutDevLicense");
     let mut data: u32 = 0;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
-    // SAFETY: Valid NUL-terminated UTF-16 registry strings and properly sized `u32` output buffer.
+    // SAFETY: Static NUL-terminated UTF-16 registry strings and properly sized `u32` output buffer.
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -347,28 +344,31 @@ fn path_to_file_uri(path: &Path) -> Result<Uri, PlatformError> {
     Uri::CreateUri(&HSTRING::from(uri)).map_err(win_err)
 }
 
-/// Probe Windows notification access using the selected backend (`Auto` uses WinRT when
-/// Package Identity is active and Developer Mode is enabled for our sparse package, and falls
-/// back seamlessly to portable `wpndatabase.db`).
+/// Probe Windows notification access using the selected backend (`Auto` or non-strict persisted
+/// `WinRt` uses WinRT when Package Identity is active and Developer Mode is enabled for our sparse
+/// package, and falls back seamlessly to portable `wpndatabase.db`).
 pub fn probe_windows_notifications(
     preference: ListenerBackendPreference,
+    strict_preference: bool,
 ) -> Result<PlatformProbeReport, PlatformError> {
     let dev_mode = is_developer_mode_enabled();
     let package_full_name = current_package_full_name();
     let is_dev_sparse = package_full_name
         .as_deref()
         .is_some_and(is_dev_sparse_package_name);
+    let winrt_identity_usable = package_full_name.is_some() && (!is_dev_sparse || dev_mode);
 
     match preference {
         ListenerBackendPreference::WpnDb => {
             return wpn_listener::probe_wpndb_notifications(dev_mode, package_full_name);
         }
-        ListenerBackendPreference::Auto
-            if package_full_name.is_none() || (is_dev_sparse && !dev_mode) =>
-        {
+        ListenerBackendPreference::Auto if !winrt_identity_usable => {
             return wpn_listener::probe_wpndb_notifications(dev_mode, package_full_name);
         }
-        ListenerBackendPreference::WinRt if package_full_name.is_none() => {
+        ListenerBackendPreference::WinRt if !winrt_identity_usable => {
+            if !strict_preference {
+                return wpn_listener::probe_wpndb_notifications(dev_mode, package_full_name);
+            }
             return Err(PlatformError::MissingPackageIdentity);
         }
         _ => {}
@@ -492,6 +492,7 @@ fn is_dev_sparse_package_name(pkg_full_name: &str) -> bool {
             .get(SPARSE_PACKAGE_NAME.len())
             .copied()
             == Some(b'_')
+        && pkg_full_name.ends_with(SPARSE_PACKAGE_PUBLISHER_ID)
 }
 
 /// Static concrete active backend handle owned by the listener supervisor (AOT Rule 10: zero `dyn`).
@@ -626,29 +627,58 @@ impl Drop for WindowsNotificationListener {
     }
 }
 
+/// Pure state-machine decision for WinRT live availability (unit-tested independently of WinRT).
+fn evaluate_winrt_availability(
+    has_pkg_id: bool,
+    is_dev_sparse: bool,
+    dev_mode_enabled: bool,
+    access: Option<PermissionState>,
+    allow_unknown: bool,
+) -> bool {
+    if !has_pkg_id || (is_dev_sparse && !dev_mode_enabled) {
+        return false;
+    }
+    match access {
+        Some(PermissionState::Allowed) => true,
+        Some(PermissionState::Unknown) => allow_unknown,
+        Some(PermissionState::Denied | PermissionState::Unsupported) | None => false,
+    }
+}
+
 fn probe_winrt_available_noninteractive(
     has_pkg_id: bool,
     is_dev_sparse: bool,
     winrt_probe: &mut Option<UserNotificationListener>,
     allow_unknown: bool,
 ) -> bool {
-    if !has_pkg_id || (is_dev_sparse && !is_developer_mode_enabled()) {
+    let dev_mode_enabled = !is_dev_sparse || is_developer_mode_enabled();
+    if !has_pkg_id || !dev_mode_enabled {
         return false;
     }
     if winrt_probe.is_none() {
         *winrt_probe = UserNotificationListener::Current().ok();
     }
-    let Some(listener) = winrt_probe.as_ref() else {
+    let access = winrt_probe
+        .as_ref()
+        .and_then(|l| l.GetAccessStatus().ok())
+        .map(map_access_status);
+    evaluate_winrt_availability(
+        has_pkg_id,
+        is_dev_sparse,
+        dev_mode_enabled,
+        access,
+        allow_unknown,
+    )
+}
+
+fn probe_wpndb_available_cached(cached_path: &mut Option<PathBuf>) -> bool {
+    if !wpn_images::is_winsqlite_available() {
         return false;
-    };
-    let Ok(raw) = listener.GetAccessStatus() else {
-        return false;
-    };
-    match map_access_status(raw) {
-        PermissionState::Allowed => true,
-        PermissionState::Unknown => allow_unknown,
-        PermissionState::Denied | PermissionState::Unsupported => false,
     }
+    if cached_path.is_none() {
+        *cached_path = wpn_images::wpndatabase_expected_path();
+    }
+    cached_path.as_ref().is_some_and(|p| p.is_file())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,6 +701,7 @@ fn run_supervisor_thread(
         .as_deref()
         .is_some_and(is_dev_sparse_package_name);
     let mut winrt_probe: Option<UserNotificationListener> = None;
+    let mut cached_wpndb_path: Option<PathBuf> = wpn_images::wpndatabase_expected_path();
     let mut winrt_prompt_exhausted = false;
     let mut requested_mode = initial_mode;
 
@@ -700,7 +731,7 @@ fn run_supervisor_thread(
     // --- Initial startup selection ---
     let mut winrt_avail =
         probe_winrt_available_noninteractive(has_pkg_id, is_dev_sparse, &mut winrt_probe, true);
-    let mut wpndb_avail = wpn_images::is_wpndb_available();
+    let mut wpndb_avail = probe_wpndb_available_cached(&mut cached_wpndb_path);
 
     let preferred_first = match requested_mode {
         ListenerBackendMode::WpnDb => ActiveListenerBackend::WpnDb,
@@ -811,18 +842,14 @@ fn run_supervisor_thread(
         winrt_available: winrt_avail,
         wpndb_available: wpndb_avail,
     };
-    let mut last_sent_status: Option<BackendStatus> = None;
-    if event_tx
-        .try_send(PlatformEvent::BackendStatusChanged(current_status))
-        .is_ok()
-    {
-        last_sent_status = Some(current_status);
-    }
+    // Initial status is delivered synchronously via `ready_tx` -> `WindowsNotificationListener::initial_status()`;
+    // avoid pushing a redundant duplicate startup `BackendStatusChanged` wakeup.
+    let mut last_sent_status: Option<BackendStatus> = Some(current_status);
     let _ = ready_tx.send(Ok(current_status));
 
-    // --- Event-driven supervision loop (5 s bounded health/revocation check, 0% idle CPU) ---
+    // --- Event-driven supervision loop (single 5 s health/revocation check, 0 allocs/tick) ---
     loop {
-        let (reconcile_requested, explicit_mode_switch) =
+        let (mut reconcile_requested, mut explicit_mode_switch) =
             match cmd_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(ListenerCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(ListenerCommand::SetBackendMode(mode)) => {
@@ -837,14 +864,46 @@ fn run_supervisor_thread(
                 Err(mpsc::RecvTimeoutError::Timeout) => (false, false),
             };
 
+        // Coalesce burst `Reconcile` wakeups (e.g. multiple `E_ACCESSDENIED` callbacks) and
+        // honor the latest mode switch / immediate shutdown before probing once.
+        let mut shutdown_requested = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ListenerCommand::Shutdown => {
+                    shutdown_requested = true;
+                    break;
+                }
+                ListenerCommand::SetBackendMode(mode) => {
+                    requested_mode = mode;
+                    if mode == ListenerBackendMode::WinRt {
+                        winrt_prompt_exhausted = false;
+                    }
+                    explicit_mode_switch = true;
+                }
+                ListenerCommand::Reconcile => {
+                    reconcile_requested = true;
+                }
+            }
+        }
+        if shutdown_requested {
+            break;
+        }
+
+        // While WinRT is already active, require strict `PermissionState::Allowed` so a runtime
+        // revert to `Unspecified` (`Unknown`) or `Denied` triggers immediate fallback to WpnDB
+        // without re-prompting `RequestAccessAsync()` on the 5 s timer.
+        let winrt_active = matches!(active, Some(ActiveListenerHandle::WinRt(_)));
+        let allow_unknown = !winrt_prompt_exhausted && !winrt_active;
         let mut next_winrt_avail = probe_winrt_available_noninteractive(
             has_pkg_id,
             is_dev_sparse,
             &mut winrt_probe,
-            !winrt_prompt_exhausted,
+            allow_unknown,
         );
-        let mut next_wpndb_avail = matches!(active, Some(ActiveListenerHandle::WpnDb { .. }))
-            || wpn_images::is_wpndb_available();
+        if winrt_active && !next_winrt_avail {
+            winrt_prompt_exhausted = true;
+        }
+        let mut next_wpndb_avail = probe_wpndb_available_cached(&mut cached_wpndb_path);
 
         let probe_status = BackendStatus {
             active: active.as_ref().map(ActiveListenerHandle::kind),
@@ -1226,24 +1285,29 @@ fn run_listener_thread(
     );
 
     let mut last_permission = initial_access;
-    // Block on control channel with a bounded low-frequency permission-health check (5s).
+    // When supervised by `WindowsNotificationListener`, the supervisor owns the single 5 s
+    // availability poll so this thread sleeps indefinitely on `wake_rx.recv()` (zero duplicate
+    // wakeups / WinRT IPC). Standalone callers keep the bounded 5 s permission-health check.
     while !shutdown.load(Ordering::Acquire) {
-        match wake_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(ListenerControl::Shutdown) => break,
-            Ok(ListenerControl::Reconcile) => {
-                reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
+        if supervisor_wake.is_some() {
+            match wake_rx.recv() {
+                Ok(ListenerControl::Shutdown) | Err(_) => break,
+                Ok(ListenerControl::Reconcile) => {
+                    reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
+                }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(raw_status) = listener.GetAccessStatus() {
-                    let mapped = map_access_status(raw_status);
-                    if mapped != last_permission {
-                        last_permission = mapped;
-                        if mapped != PermissionState::Allowed
-                            && let Some(ref sup) = supervisor_wake
-                        {
-                            let _ = sup.send(ListenerCommand::Reconcile);
-                        } else {
+        } else {
+            match wake_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(ListenerControl::Shutdown) => break,
+                Ok(ListenerControl::Reconcile) => {
+                    reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(raw_status) = listener.GetAccessStatus() {
+                        let mapped = map_access_status(raw_status);
+                        if mapped != last_permission {
+                            last_permission = mapped;
                             let _ = event_tx.try_send(PlatformEvent::PermissionChanged(mapped));
                             if mapped == PermissionState::Allowed {
                                 reconcile_now(&listener, &event_tx, &cached_icon_apps, false);
@@ -1486,5 +1550,128 @@ mod tests {
         let extended_unc =
             encode_path_to_file_uri_str(Path::new(r"\\?\UNC\server\share\dir")).expect("UNC");
         assert_eq!(extended_unc, "file://server/share/dir");
+    }
+
+    #[test]
+    fn dev_sparse_package_detection_checks_name_and_dev_publisher_id() {
+        assert!(is_dev_sparse_package_name(
+            "NexaVR.Notifications_0.2.0.0_x64__c42bes79dgp6p"
+        ));
+        assert!(is_dev_sparse_package_name(
+            "NexaVR.Notifications_0.1.0.0_x64__c42bes79dgp6p"
+        ));
+        // Signed MSIX with a different publisher ID must NOT be misclassified as dev-sparse.
+        assert!(!is_dev_sparse_package_name(
+            "NexaVR.Notifications_1.0.0.0_x64__8wekyb3d8bbwe"
+        ));
+        assert!(!is_dev_sparse_package_name(
+            "NexaVR.NotificationsExtra_0.2.0.0_x64__c42bes79dgp6p"
+        ));
+    }
+
+    #[test]
+    fn winrt_availability_state_machine_handles_revocation_unknown_and_recovery() {
+        // Missing package identity -> always unavailable.
+        assert!(!evaluate_winrt_availability(
+            false,
+            false,
+            true,
+            Some(PermissionState::Allowed),
+            true
+        ));
+        // Dev-sparse package with Dev Mode disabled -> unavailable even if access was Allowed.
+        assert!(!evaluate_winrt_availability(
+            true,
+            true,
+            false,
+            Some(PermissionState::Allowed),
+            true
+        ));
+        // Signed non-dev package remains available even with Dev Mode disabled.
+        assert!(evaluate_winrt_availability(
+            true,
+            false,
+            false,
+            Some(PermissionState::Allowed),
+            false
+        ));
+        // Runtime revert to Unknown (`Unspecified`) while active (`allow_unknown = false`) -> unavailable.
+        assert!(!evaluate_winrt_availability(
+            true,
+            true,
+            true,
+            Some(PermissionState::Unknown),
+            false
+        ));
+        // Initial unprompted Unknown (`allow_unknown = true`) -> allowed to try once.
+        assert!(evaluate_winrt_availability(
+            true,
+            true,
+            true,
+            Some(PermissionState::Unknown),
+            true
+        ));
+        // Denied / Unsupported -> unavailable regardless of `allow_unknown`.
+        assert!(!evaluate_winrt_availability(
+            true,
+            true,
+            true,
+            Some(PermissionState::Denied),
+            true
+        ));
+        // Recovery once user grants Allowed again (even when `allow_unknown = false`).
+        assert!(evaluate_winrt_availability(
+            true,
+            true,
+            true,
+            Some(PermissionState::Allowed),
+            false
+        ));
+    }
+
+    #[test]
+    fn backend_status_resolve_target_and_fallback_cover_all_combinations() {
+        let both = BackendStatus {
+            active: Some(ActiveListenerBackend::WinRt),
+            winrt_available: true,
+            wpndb_available: true,
+        };
+        assert_eq!(
+            both.resolve_target(ListenerBackendMode::Auto),
+            Some(ActiveListenerBackend::WinRt)
+        );
+        assert_eq!(
+            both.resolve_target(ListenerBackendMode::WinRt),
+            Some(ActiveListenerBackend::WinRt)
+        );
+        assert_eq!(
+            both.resolve_target(ListenerBackendMode::WpnDb),
+            Some(ActiveListenerBackend::WpnDb)
+        );
+        assert!(!both.is_fallback_for(ListenerBackendMode::Auto));
+        assert!(!both.is_fallback_for(ListenerBackendMode::WinRt));
+        assert!(both.is_fallback_for(ListenerBackendMode::WpnDb));
+
+        let wpndb_only = BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: false,
+            wpndb_available: true,
+        };
+        assert_eq!(
+            wpndb_only.resolve_target(ListenerBackendMode::WinRt),
+            Some(ActiveListenerBackend::WpnDb)
+        );
+        assert!(wpndb_only.is_fallback_for(ListenerBackendMode::WinRt));
+        assert!(!wpndb_only.is_fallback_for(ListenerBackendMode::Auto));
+
+        let none = BackendStatus {
+            active: None,
+            winrt_available: false,
+            wpndb_available: false,
+        };
+        assert_eq!(none.resolve_target(ListenerBackendMode::Auto), None);
+        assert_eq!(none.resolve_target(ListenerBackendMode::WinRt), None);
+        assert_eq!(none.resolve_target(ListenerBackendMode::WpnDb), None);
+        assert!(!none.is_fallback_for(ListenerBackendMode::WinRt));
     }
 }

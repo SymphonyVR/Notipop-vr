@@ -165,7 +165,7 @@ fn run() -> Result<(), String> {
             )? {
                 return Ok(());
             }
-            run_probe_windows(backend_pref)
+            run_probe_windows(backend_pref, strict_backend)
         }
         Mode::ProbeSteamVr => run_probe_steamvr(&config),
         Mode::SetAutostart(enable) => run_set_autostart(&config, enable),
@@ -466,10 +466,16 @@ fn run_unregister_identity() -> Result<(), String> {
     }
 }
 
-fn run_probe_windows(preference: ListenerBackendPreference) -> Result<(), String> {
+fn run_probe_windows(
+    preference: ListenerBackendPreference,
+    strict_preference: bool,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        match vr_notifications::platform::windows::probe_windows_notifications(preference) {
+        match vr_notifications::platform::windows::probe_windows_notifications(
+            preference,
+            strict_preference,
+        ) {
             Ok(report) => {
                 println!("Listener Backend:         {}", report.backend.as_str());
                 println!(
@@ -499,7 +505,7 @@ fn run_probe_windows(preference: ListenerBackendPreference) -> Result<(), String
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = preference;
+        let _ = (preference, strict_preference);
         Err("Windows notification probe is only supported on Windows".to_owned())
     }
 }

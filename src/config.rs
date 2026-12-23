@@ -456,4 +456,19 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_ron_without_listener_backend_defaults_to_auto() {
+        let legacy_ron = r#"(
+            overlay: (),
+            behavior: (
+                display_duration_ms: 4000,
+                do_not_disturb: false,
+            ),
+            filter: (),
+        )"#;
+        let parsed: AppConfig = ron::from_str(legacy_ron).expect("parse legacy RON");
+        assert_eq!(parsed.behavior.listener_backend, ListenerBackendMode::Auto);
+        assert_eq!(parsed.behavior.display_duration_ms, 4000);
+    }
 }

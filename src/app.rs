@@ -12,7 +12,7 @@ use crate::notification::{
 use crate::platform::{BackendStatus, ListenerCommand, PlatformEvent};
 use crate::scheduler::{DashboardMode, FadeAction, ReactiveScheduler};
 use crate::ui::{
-    DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState,
+    DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState, DashboardTab,
     EmbeddedNotificationRenderer, PersistenceStatus, RenderFrameStats,
 };
 use crate::vr::{DashboardEvent, VrPresenter, VrRuntimeStatus};
@@ -312,7 +312,10 @@ impl<P: VrPresenter> NotificationApp<P> {
                 }
             }
             PlatformEvent::BackendStatusChanged(status) => {
-                if self.dashboard_state.set_backend_status(status) && self.dashboard_state.active {
+                if self.dashboard_state.set_backend_status(status)
+                    && self.dashboard_state.active
+                    && self.dashboard_state.tab == DashboardTab::Appearance
+                {
                     self.dashboard_submit_pending = true;
                 }
             }

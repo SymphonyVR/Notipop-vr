@@ -813,8 +813,21 @@ mod sqlite_ffi {
         dir.is_dir().then_some(dir)
     }
 
+    /// Expected `wpndatabase.db` path computed once without filesystem I/O so callers can
+    /// cache the `PathBuf` and probe `path.is_file()` with zero repeated allocations.
+    pub fn wpndatabase_expected_path() -> Option<PathBuf> {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+        Some(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Notifications")
+                .join("wpndatabase.db"),
+        )
+    }
+
     pub fn wpndatabase_path() -> Option<PathBuf> {
-        let path = wpndatabase_dir()?.join("wpndatabase.db");
+        let path = wpndatabase_expected_path()?;
         path.is_file().then_some(path)
     }
 
@@ -823,10 +836,14 @@ mod sqlite_ffi {
         CString::new(db_path.to_str()?).ok()
     }
 
-    /// Cheap live availability probe for the portable `wpndatabase.db` watcher
-    /// (`System32\winsqlite3.dll` cached in `OnceLock` + `wpndatabase.db` present on disk).
+    /// Cheap O(1) availability check for `System32\winsqlite3.dll` (cached in `OnceLock`).
+    pub fn is_winsqlite_available() -> bool {
+        winsqlite_api().is_some()
+    }
+
+    /// Cheap live availability probe for the portable `wpndatabase.db` watcher.
     pub fn is_wpndb_available() -> bool {
-        winsqlite_api().is_some() && wpndatabase_path().is_some()
+        is_winsqlite_available() && wpndatabase_path().is_some()
     }
 
     fn open_wpndb_readonly_cstr(path_cstr: &CStr, busy_ms: c_int) -> Option<SqliteDbGuard> {
@@ -1138,8 +1155,9 @@ ORDER BY n.Id DESC LIMIT ?1\0";
 
 #[cfg(target_os = "windows")]
 pub use sqlite_ffi::{
-    StreamBatchSummary, WpnDbSession, is_wpndb_available, query_max_toast_id,
-    query_toast_xml_by_id, wpndatabase_dir, wpndatabase_path, wpndatabase_path_cstr,
+    StreamBatchSummary, WpnDbSession, is_winsqlite_available, is_wpndb_available,
+    query_max_toast_id, query_toast_xml_by_id, wpndatabase_dir, wpndatabase_expected_path,
+    wpndatabase_path, wpndatabase_path_cstr,
 };
 
 #[cfg(test)]

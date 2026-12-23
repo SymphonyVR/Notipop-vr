@@ -409,13 +409,16 @@ impl DashboardState {
     }
 
     /// Sync live OS listener backend availability and active/fallback status into the UI.
-    /// Returns `true` if status changed and a redraw is needed.
+    /// Returns `true` if status changed; marks `needs_render` only while the Appearance tab is active
+    /// (tab entry / switching already forces a full redraw).
     pub fn set_backend_status(&mut self, status: BackendStatus) -> bool {
         if self.backend_status == status {
             return false;
         }
         self.backend_status = status;
-        self.needs_render = true;
+        if self.active && self.tab == DashboardTab::Appearance {
+            self.needs_render = true;
+        }
         true
     }
 
@@ -1677,9 +1680,12 @@ impl DashboardRenderer {
         // 4b. Update Appearance listener backend selector row (synced live with OS fallback state).
         match state.tab {
             DashboardTab::Appearance => {
+                let is_fallback = backend_status.is_fallback_for(active_backend_mode);
+                let prev_is_fallback =
+                    self.prev.backend_status.is_fallback_for(self.prev.active_backend_mode);
                 let label_dirty = full_frame
-                    || self.prev.backend_status != backend_status
-                    || self.prev.active_backend_mode != active_backend_mode;
+                    || self.prev.backend_status.active != backend_status.active
+                    || prev_is_fallback != is_fallback;
                 if label_dirty {
                     self.world.update_node(
                         self.backend_label_node,
@@ -1687,7 +1693,7 @@ impl DashboardRenderer {
                     );
                     self.scratch_val.clear();
                     let label_color = match backend_status.active {
-                        Some(running) if backend_status.is_fallback_for(active_backend_mode) => {
+                        Some(running) if is_fallback => {
                             let _ = write!(
                                 self.scratch_val,
                                 "Listener (Fallback: {})",
@@ -2501,11 +2507,26 @@ mod tests {
         });
         assert_parity(&mut inc, &state, &active, &saved, res, "backend WinRT revoked fallback");
 
-        // Unavailable WinRT button must be strictly non-selectable (no state mutation, no redraw).
-        state.staged.behavior.listener_backend = ListenerBackendMode::Auto;
-        assert_parity(&mut inc, &state, &active, &saved, res, "staged back to Auto while WinRT gray");
-        let _ = state.take_needs_render();
+        // Verify disabled WinRT button renders muted gray (not blue accent) even when staged == WinRt.
         let winrt_btn = BACKEND_BUTTONS[1].rect;
+        let sample_px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y as usize) * (DASHBOARD_WIDTH as usize) + (x as usize)) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        let disabled_fill = sample_px(inc.render(&state, &active, &saved, res), winrt_btn.x + 12, winrt_btn.y + 12);
+        assert!(
+            disabled_fill[2] < 60 && disabled_fill[2].abs_diff(disabled_fill[0]) < 15,
+            "disabled WinRT button fill should be muted neutral gray, got {disabled_fill:?}"
+        );
+
+        // Apply changing active_backend_mode (WinRt -> Auto) with unchanged backend_status
+        // transitions label from Fallback -> Active cleanly via partial DamageRect.
+        state.staged.behavior.listener_backend = ListenerBackendMode::Auto;
+        active.behavior.listener_backend = ListenerBackendMode::Auto;
+        assert_parity(&mut inc, &state, &active, &saved, res, "Apply Fallback -> Active label parity");
+
+        // Unavailable WinRT button must be strictly non-selectable (no state mutation, no redraw).
+        let _ = state.take_needs_render();
         let act_disabled = state.handle_event(DashboardEvent::PointerDown {
             x: winrt_btn.x as f32 + 20.0,
             y: winrt_btn.y as f32 + 20.0,
@@ -2517,6 +2538,42 @@ mod tests {
             "clicking disabled WinRT must not mutate staged backend"
         );
         assert!(inc.render_if_dirty(&state, &active, &saved, res).is_none());
+
+        // All backends unavailable (`active: None`): all 3 buttons disabled and non-selectable.
+        state.set_backend_status(BackendStatus {
+            active: None,
+            winrt_available: false,
+            wpndb_available: false,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "all backends unavailable");
+        for btn in BACKEND_BUTTONS {
+            assert!(!state.is_control_enabled(btn.id));
+            let _ = state.take_needs_render();
+            let act = state.handle_event(DashboardEvent::PointerDown {
+                x: btn.rect.x as f32 + 20.0,
+                y: btn.rect.y as f32 + 20.0,
+            });
+            assert!(!act.should_render_dashboard, "disabled {} must be non-selectable", btn.label);
+        }
+
+        // Appearance -> Placement -> Appearance round-trip after backend status change on Placement.
+        let place_x = TAB_PLACEMENT_BTN.rect.x as f32 + 20.0;
+        let place_y = TAB_PLACEMENT_BTN.rect.y as f32 + 20.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: place_x, y: place_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "return to Placement");
+        let _ = state.take_needs_render();
+        assert!(state.set_backend_status(BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: false,
+            wpndb_available: true,
+        }));
+        assert!(
+            !state.take_needs_render(),
+            "BackendStatusChanged on Placement tab must not mark needs_render"
+        );
+        assert!(inc.render_if_dirty(&state, &active, &saved, res).is_none());
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "re-enter Appearance with updated status");
 
         // Manual Yaw pointer drag disables face_viewer; Defaults restores both autostart & face_viewer.
         let mut s2 = DashboardState::new(&saved);

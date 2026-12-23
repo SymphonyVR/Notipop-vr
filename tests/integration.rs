@@ -1096,14 +1096,64 @@ fn dashboard_backend_selector_syncs_live_with_fallback_and_blocks_unavailable() 
         Ok(ListenerCommand::SetBackendMode(ListenerBackendMode::WinRt))
     );
 
-    // 7. Clicking Defaults resets listener_backend back to Auto.
+    // 7. Clicking Defaults resets listener_backend back to Auto, and Apply dispatches SetBackendMode(Auto).
     app.presenter_mut()
         .dashboard_events
         .push(DashboardEvent::PointerDown { x: 650.0, y: 660.0 });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 });
     let t9 = t8 + Duration::from_millis(60);
     app.tick(t9, sys);
     assert_eq!(
         app.dashboard_state().staged.behavior.listener_backend,
         ListenerBackendMode::Auto
     );
+    assert_eq!(
+        cmd_rx.try_recv(),
+        Ok(ListenerCommand::SetBackendMode(ListenerBackendMode::Auto))
+    );
+
+    // 8. BackendStatusChanged on Placement tab (or while Dashboard closed) triggers 0 extra submits.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 120.0, y: 112.0 });
+    let t10 = t9 + Duration::from_millis(60);
+    app.tick(t10, sys);
+    let submits_on_placement = app.presenter().dashboard_submit_count;
+    let t11 = t10 + Duration::from_millis(60);
+    app.handle_platform_event(
+        PlatformEvent::BackendStatusChanged(BackendStatus {
+            active: Some(ActiveListenerBackend::WpnDb),
+            winrt_available: false,
+            wpndb_available: true,
+        }),
+        t11,
+        sys,
+    );
+    app.tick(t11, sys);
+    assert_eq!(
+        app.presenter().dashboard_submit_count,
+        submits_on_placement,
+        "BackendStatusChanged on Placement tab must emit 0 redraws/submits"
+    );
+
+    // Close Dashboard tab -> BackendStatusChanged while closed also emits 0 submits.
+    app.presenter_mut().dashboard_tab_active = false;
+    let t12 = t11 + Duration::from_millis(60);
+    app.tick(t12, sys);
+    assert!(!app.dashboard_renderer_allocated());
+    let submits_when_closed = app.presenter().dashboard_submit_count;
+    let t13 = t12 + Duration::from_millis(60);
+    app.handle_platform_event(
+        PlatformEvent::BackendStatusChanged(BackendStatus {
+            active: Some(ActiveListenerBackend::WinRt),
+            winrt_available: true,
+            wpndb_available: true,
+        }),
+        t13,
+        sys,
+    );
+    app.tick(t13, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, submits_when_closed);
 }
