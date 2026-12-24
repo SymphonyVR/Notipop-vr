@@ -73,11 +73,33 @@ impl SteamVrOverlay {
     pub fn is_vrserver_running() -> bool {
         #[cfg(target_os = "windows")]
         {
-            is_windows_process_running("vrserver.exe")
+            find_windows_process_pid("vrserver.exe").is_some()
         }
         #[cfg(not(target_os = "windows"))]
         {
             true
+        }
+    }
+
+    /// Whether a *fresh* SteamVR session is available to attach to: `vrserver.exe` must be
+    /// running AND must not be the instance we were connected to when SteamVR shut down.
+    /// A dying `vrserver.exe` lingers for several seconds after Quit; attaching to it makes
+    /// OpenVR's client respawn a brand-new `vrserver.exe`/`vrmonitor.exe` (auto-relaunch bug).
+    fn fresh_vrserver_available() -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(pid) = find_windows_process_pid("vrserver.exe") else {
+                return Err("vrserver.exe is not running".into());
+            };
+            let stale = STALE_VRSERVER_PID.load(std::sync::atomic::Ordering::Acquire);
+            if stale != 0 && stale == pid {
+                return Err("previous vrserver.exe is still shutting down".into());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(())
         }
     }
 
@@ -278,10 +300,8 @@ impl VrPresenter for SteamVrOverlay {
         if !Self::is_runtime_installed() {
             return Err(VrError::RuntimeNotInstalled);
         }
-        if !Self::is_vrserver_running() {
-            return Err(VrError::RuntimeNotRunning(
-                "vrserver.exe is not running".into(),
-            ));
+        if let Err(reason) = Self::fresh_vrserver_available() {
+            return Err(VrError::RuntimeNotRunning(reason));
         }
 
         let mut err: sys::EVRInitError = sys::EVRInitError_VRInitError_None;
@@ -755,6 +775,13 @@ impl VrPresenter for SteamVrOverlay {
 
     fn shutdown(&mut self) {
         if self.initialized {
+            // Remember the vrserver instance we are detaching from so reconnect attempts never
+            // attach to it while it is still exiting (which would respawn SteamVR).
+            #[cfg(target_os = "windows")]
+            STALE_VRSERVER_PID.store(
+                find_windows_process_pid("vrserver.exe").unwrap_or(0),
+                std::sync::atomic::Ordering::Release,
+            );
             if !self.overlay.is_null() {
                 // SAFETY: Destroy owned overlays before `VR_ShutdownInternal`.
                 // Never call `DestroyOverlay` on `thumbnail_handle` — OpenVR owns it
@@ -975,8 +1002,12 @@ fn build_dashboard_thumbnail_rgba8() -> Vec<u8> {
     out
 }
 
+/// PID of the `vrserver.exe` instance active when we last detached from SteamVR (0 = none).
 #[cfg(target_os = "windows")]
-fn is_windows_process_running(target_exe: &str) -> bool {
+static STALE_VRSERVER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+fn find_windows_process_pid(target_exe: &str) -> Option<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::ProcessStatus::EnumProcesses;
     use windows::Win32::System::Threading::{
@@ -992,7 +1023,7 @@ fn is_windows_process_running(target_exe: &str) -> bool {
         // SAFETY: `pids` is a valid writable slice of `u32` and `needed` is valid.
         let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), byte_len, &mut needed) };
         if ok.is_err() {
-            return false;
+            return None;
         }
         if needed < byte_len || pids.len() >= 16384 {
             break needed as usize;
@@ -1029,11 +1060,11 @@ fn is_windows_process_running(target_exe: &str) -> bool {
             let full = String::from_utf16_lossy(&name_buf[..len as usize]);
             let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
             if base.eq_ignore_ascii_case(target_exe) {
-                return true;
+                return Some(pid);
             }
         }
     }
-    false
+    None
 }
 
 fn init_error_string(err: sys::EVRInitError) -> String {
