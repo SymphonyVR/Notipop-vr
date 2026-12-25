@@ -97,7 +97,7 @@ Generate a starter configuration file with:
 
 Key sections in `AppConfig` ([src/config.rs](src/config.rs)):
 
-- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.41`), `position_meters` (`[0.0, -0.08, -0.85]`), `face_viewer` (`true`), `pitch_deg` (`-5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
+- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.41`), `position_meters` (`[0.0, -0.08, -0.85]`), `face_viewer` (`true`), `pitch_deg` (`-5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `entry_animation` (`Fade`), `exit_animation` (`Pop`), `queued_transition` (`Fade`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
 - **`behavior`:** `display_duration_ms` (`5000`), `max_visible` (`1`), `max_pending` (`16`), `max_cached_icons` (`64`), `max_body_bytes` (`4096`), `max_title_bytes` (`256`), `dedup_window_ms` (`3000`), `burst_window_ms` (`10000`), `burst_max_per_app` (`5`), `do_not_disturb` (`false`), `privacy_mode` (`Off` | `HideBody` | `HideTitleAndBody`), `autostart_with_steamvr` (`true`), `listener_backend` (`Auto` | `WinRt` | `WpnDb`), `steamvr_health_check_ms` (`2000`).
 - **`filter`:** Case-insensitive per-application allowlist and blocklist rules.
 

@@ -60,6 +60,11 @@ pub trait VrPresenter {
     }
     fn submit_rgba8(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), VrError>;
     fn set_alpha(&mut self, alpha: f32) -> Result<(), VrError>;
+    /// Scale the live overlay width symmetrically around its center for pop-in/pop-out
+    /// animations without re-rendering or re-uploading pixels.
+    fn set_width_scale(&mut self, _scale: f32) -> Result<(), VrError> {
+        Ok(())
+    }
     fn show(&mut self) -> Result<(), VrError>;
     fn hide(&mut self) -> Result<(), VrError>;
     /// Whether the SteamVR system dashboard is currently open (any tab).
@@ -72,6 +77,33 @@ pub trait VrPresenter {
     }
     /// Drain pending dashboard tab input/visibility events into `out` (reusing allocation).
     fn poll_dashboard_events(&mut self, _out: &mut Vec<DashboardEvent>) {}
+    /// Absolute instant when a deferred post-vsync dashboard swap should be polled again.
+    /// Implementations return a cached `Instant` (zero IPC per loop iteration; `None` when idle).
+    fn dashboard_swap_due_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+    /// Returns `true` once if the presenter switched dashboard submission paths mid-session
+    /// and needs a fresh frame to avoid leaving a blank panel.
+    fn take_dashboard_repaint_needed(&mut self) -> bool {
+        false
+    }
+    /// Returns `true` once if the user explicitly clicked SteamVR's dashboard Close (`X`)
+    /// button (`VREvent_OverlayClosed`), signaling Notipop-VR to exit cleanly instead of
+    /// disconnecting and reconnecting.
+    fn take_close_requested(&mut self) -> bool {
+        false
+    }
+    /// Whether notification overlays submitted to this presenter should always use premultiplied
+    /// RGBA8 (`VROverlayFlags_IsPremultiplied = true`) for clean compositor mipmaps and filtering,
+    /// even when loading a legacy RON config saved with `premultiplied_alpha: false`.
+    fn prefers_premultiplied_overlay_alpha(&self) -> bool {
+        false
+    }
+    /// Whether dashboard frames submitted to this presenter should use premultiplied RGBA8
+    /// (recommended for SteamVR compositor mipmaps and bilinear filtering).
+    fn dashboard_uses_premultiplied_alpha(&self) -> bool {
+        false
+    }
     /// Upload a freshly rendered RGBA8 frame for the settings dashboard tab.
     fn submit_dashboard_rgba8(
         &mut self,
@@ -109,8 +141,10 @@ pub struct HeadlessPresenter {
     pub connected: bool,
     pub visible: bool,
     pub current_alpha: f32,
+    pub current_width_scale: f32,
     pub submit_count: u64,
     pub alpha_update_count: u64,
+    pub scale_update_count: u64,
     pub show_count: u64,
     pub hide_count: u64,
     pub configure_count: u64,
@@ -125,6 +159,11 @@ pub struct HeadlessPresenter {
     pub dashboard_events: Vec<DashboardEvent>,
     pub dashboard_submit_count: u64,
     pub dashboard_clear_count: u64,
+    pub simulate_dashboard_repaint_needed: bool,
+    pub simulate_close_requested: bool,
+    pub simulated_dashboard_swap_due_at: Option<std::time::Instant>,
+    pub dashboard_poll_count: u64,
+    pub simulate_prefers_premultiplied_overlay_alpha: bool,
     pub last_dashboard_dimensions: (u32, u32),
     pub last_dashboard_payload_bytes: usize,
     pub visible_in_dashboard: bool,
@@ -137,6 +176,7 @@ impl HeadlessPresenter {
     pub fn new_connected() -> Self {
         Self {
             connected: true,
+            current_width_scale: 1.0,
             ..Self::default()
         }
     }
@@ -172,6 +212,7 @@ impl VrPresenter for HeadlessPresenter {
             return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
         }
         self.current_alpha = config.opacity;
+        self.current_width_scale = 1.0;
         self.configure_count += 1;
         self.last_configured_overlay = Some(config.clone());
         Ok(())
@@ -215,6 +256,19 @@ impl VrPresenter for HeadlessPresenter {
         Ok(())
     }
 
+    fn set_width_scale(&mut self, scale: f32) -> Result<(), VrError> {
+        if !self.connected {
+            return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
+        }
+        self.current_width_scale = if scale.is_finite() {
+            scale.clamp(0.1, 2.0)
+        } else {
+            1.0
+        };
+        self.scale_update_count += 1;
+        Ok(())
+    }
+
     fn show(&mut self) -> Result<(), VrError> {
         if !self.connected {
             return Err(VrError::RuntimeNotRunning("headless disconnected".into()));
@@ -243,9 +297,28 @@ impl VrPresenter for HeadlessPresenter {
 
     fn poll_dashboard_events(&mut self, out: &mut Vec<DashboardEvent>) {
         out.clear();
-        if self.connected && !self.dashboard_events.is_empty() {
-            out.append(&mut self.dashboard_events);
+        if self.connected {
+            self.dashboard_poll_count += 1;
+            if !self.dashboard_events.is_empty() {
+                out.append(&mut self.dashboard_events);
+            }
         }
+    }
+
+    fn dashboard_swap_due_at(&self) -> Option<std::time::Instant> {
+        self.connected.then_some(self.simulated_dashboard_swap_due_at).flatten()
+    }
+
+    fn take_dashboard_repaint_needed(&mut self) -> bool {
+        std::mem::take(&mut self.simulate_dashboard_repaint_needed)
+    }
+
+    fn take_close_requested(&mut self) -> bool {
+        std::mem::take(&mut self.simulate_close_requested)
+    }
+
+    fn prefers_premultiplied_overlay_alpha(&self) -> bool {
+        self.simulate_prefers_premultiplied_overlay_alpha
     }
 
     fn submit_dashboard_rgba8(
@@ -358,12 +431,40 @@ pub fn headset_relative_matrix(
     ]
 }
 
-/// Compute an HMD-PPD-matched overlay buffer resolution `(width, height)` aligned to
-/// multiples of 4 so un-mipmapped OpenVR bilinear sampling stays in the `~1.15x..1.25x`
-/// sharpness sweet spot instead of suffering >2x minification aliasing.
+/// Recover the 100% HMD distortion-compensated eye width for overlay PPD calculations,
+/// independent of SteamVR's global game `supersampleScale` (which can be e.g. `0.20` while
+/// High Quality overlays still composite at native panel resolution).
 ///
-/// `eye_width` comes from `IVRSystem::GetRecommendedRenderTargetSize`, and `tan_span_x`
-/// is `|right - left|` from `IVRSystem::GetProjectionRaw`.
+/// Leaves `ppd_oversample` as the sole explicit texel-to-HMD-pixel ratio (no hidden extra
+/// multiplier). When `supersample_manual_override == Some(false)` (legacy SteamVR 1.x auto
+/// mode where a stale `supersampleScale` key may remain on disk), `supersample_scale` is ignored.
+pub fn normalize_overlay_eye_width(
+    raw_eye_w: u32,
+    supersample_scale: Option<f32>,
+    supersample_manual_override: Option<bool>,
+) -> u32 {
+    if raw_eye_w == 0 {
+        return 0;
+    }
+    let ss_linear = if supersample_manual_override == Some(false) {
+        1.0
+    } else {
+        match supersample_scale {
+            // Continuous clamp across all finite positive scales (no jump at 0.10 or 4.0).
+            Some(ss) if ss.is_finite() && ss > 0.0 => ss.clamp(0.10, 4.0).sqrt(),
+            _ => 1.0,
+        }
+    };
+    let base_100pct_w = (raw_eye_w as f32) / ss_linear;
+    base_100pct_w.round().clamp(512.0, 8192.0) as u32
+}
+
+/// Compute an HMD-PPD-matched overlay buffer resolution `(width, height)` aligned to
+/// multiples of 4 so SteamVR compositor sampling stays crisp across viewing distance,
+/// physical width, and cylindrical curvature.
+///
+/// `eye_width` is the overlay-normalized 100% HMD eye target width (independent of game
+/// supersampling), and `tan_span_x` is `|right - left|` from `IVRSystem::GetProjectionRaw`.
 pub fn compute_hmd_matched_resolution(
     eye_width: u32,
     tan_span_x: f32,
@@ -387,8 +488,27 @@ pub fn compute_hmd_matched_resolution(
     } else {
         1.20
     };
+    let curvature = if config.curvature.is_finite() {
+        config.curvature.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
-    let hmd_px_w = (eye_width as f32) * ((phys_w / dist) / tan_span_x);
+    // OpenVR's `SetOverlayCurvature(c)` wraps arc width `W` onto a cylinder of radius
+    // `R = W / (2*pi*c)` (half-arc `phi = pi*c`). The outer edges curve closer toward the
+    // eye by sagitta `s = R * (1 - cos(min(phi, pi/2)))`, increasing perceived angular size
+    // and requiring denser texels along curved edges. Beyond `c = 0.50` (`>180°` wrap),
+    // the cylinder's maximum forward protrusion equals `R` itself and shrinks as `R` tightens.
+    let effective_dist = if curvature > 1e-4 {
+        let half_arc = std::f32::consts::PI * curvature;
+        let radius = phys_w / (2.0 * half_arc);
+        let sagitta = radius * (1.0 - half_arc.min(std::f32::consts::FRAC_PI_2).cos());
+        (dist - sagitta).max(dist * 0.5).max(0.15)
+    } else {
+        dist
+    };
+
+    let hmd_px_w = (eye_width as f32) * ((phys_w / effective_dist) / tan_span_x);
     let raw_w = (hmd_px_w * oversample).round();
     if !raw_w.is_finite() {
         return None;
@@ -405,6 +525,124 @@ pub fn compute_hmd_matched_resolution(
 fn round_to_mult4(val: u32, min: u32, max: u32) -> u32 {
     let rounded = (val.saturating_add(2)) & !3;
     rounded.clamp(min, max)
+}
+
+/// Generate a crisp 128x128 straight-alpha RGBA8 taskbar icon (suitable for PNG export).
+pub fn build_dashboard_thumbnail_rgba8() -> Vec<u8> {
+    build_dashboard_thumbnail_rgba8_with_alpha(false)
+}
+
+/// Generate a crisp 128x128 RGBA8 taskbar icon (dark rounded slate tile + notification card glyph)
+/// with 4x4 stratified supersampled anti-aliasing on rounded corners, glass rim, and alert dot.
+pub fn build_dashboard_thumbnail_rgba8_with_alpha(premultiplied: bool) -> Vec<u8> {
+    const SIZE: usize = 128;
+    const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    let mut out = vec![0u8; SIZE * SIZE * 4];
+    let half = SIZE as f32 * 0.5;
+    let r = 28.0_f32;
+    let b = half - r;
+
+    for y in 0..SIZE {
+        let py_c = y as f32 + 0.5;
+        let qy_c = (py_c - half).abs() - b;
+        for x in 0..SIZE {
+            let px_c = x as f32 + 0.5;
+            let qx_c = (px_c - half).abs() - b;
+            let dist_c = qx_c.max(0.0).hypot(qy_c.max(0.0)) + qx_c.max(qy_c).min(0.0) - r;
+            if dist_c >= 0.85 {
+                continue;
+            }
+
+            let (cov, rim) = if dist_c <= -3.7 {
+                (1.0, 0.0)
+            } else {
+                let mut inside = 0.0_f32;
+                let mut rim_sum = 0.0_f32;
+                for &sy in &SUB {
+                    let qy = (y as f32 + sy - half).abs() - b;
+                    for &sx in &SUB {
+                        let qx = (x as f32 + sx - half).abs() - b;
+                        let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                        if d < 0.0 {
+                            inside += 1.0;
+                            let rt = ((d + 3.0) / 3.0).clamp(0.0, 1.0);
+                            rim_sum += rt * rt * (3.0 - 2.0 * rt) * 0.65;
+                        }
+                    }
+                }
+                if inside == 0.0 {
+                    continue;
+                }
+                (inside * (1.0 / 16.0), rim_sum / inside)
+            };
+
+            let t = py_c / SIZE as f32;
+            let mut cr = 26.0 + (14.0 - 26.0) * t;
+            let mut cg = 36.0 + (20.0 - 36.0) * t;
+            let mut cb = 58.0 + (34.0 - 58.0) * t;
+
+            // Smooth 4x4-averaged blue rim highlight along the outer rounded tile contour.
+            if rim > 0.0 {
+                cr = cr * (1.0 - rim) + 110.0 * rim;
+                cg = cg * (1.0 - rim) + 168.0 * rim;
+                cb = cb * (1.0 - rim) + 255.0 * rim;
+            }
+
+            // Crisp stylized notification card glyph in center.
+            let in_card = (26..102).contains(&x) && (42..86).contains(&y);
+            let in_accent = (34..40).contains(&x) && (50..78).contains(&y);
+            let in_line1 = (48..90).contains(&x) && (54..61).contains(&y);
+            let in_line2 = (48..78).contains(&x) && (67..74).contains(&y);
+            if in_card {
+                cr = 44.0;
+                cg = 58.0;
+                cb = 86.0;
+            }
+            if in_accent {
+                cr = 96.0;
+                cg = 165.0;
+                cb = 250.0;
+            }
+            if in_line1 || in_line2 {
+                cr = 240.0;
+                cg = 246.0;
+                cb = 255.0;
+            }
+            // Supersampled alert dot on top-right corner of the card glyph.
+            let dot_dist = (px_c - 96.0).hypot(py_c - 42.0);
+            if dot_dist <= 10.35 {
+                let dot_cov = if dot_dist <= 8.65 {
+                    1.0
+                } else {
+                    let mut hits = 0.0_f32;
+                    for &sy in &SUB {
+                        for &sx in &SUB {
+                            if (x as f32 + sx - 96.0).hypot(y as f32 + sy - 42.0) <= 9.5 {
+                                hits += 1.0;
+                            }
+                        }
+                    }
+                    hits * (1.0 / 16.0)
+                };
+                cr = cr * (1.0 - dot_cov) + 96.0 * dot_cov;
+                cg = cg * (1.0 - dot_cov) + 165.0 * dot_cov;
+                cb = cb * (1.0 - dot_cov) + 250.0 * dot_cov;
+            }
+
+            let off = (y * SIZE + x) * 4;
+            if premultiplied {
+                out[off] = (cr * cov + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 1] = (cg * cov + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 2] = (cb * cov + 0.5).clamp(0.0, 255.0) as u8;
+            } else {
+                out[off] = cr.clamp(0.0, 255.0) as u8;
+                out[off + 1] = cg.clamp(0.0, 255.0) as u8;
+                out[off + 2] = cb.clamp(0.0, 255.0) as u8;
+            }
+            out[off + 3] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -429,9 +667,75 @@ mod tests {
         assert_eq!(h % 4, 0);
         assert!((512..=1280).contains(&w));
         assert!((160..=512).contains(&h));
-        // 2560 * ((0.41 / 0.854) / 2.30) * 1.20 ≈ 640 px wide x 200 px tall.
-        assert!((620..=680).contains(&w), "unexpected width {w}");
-        assert!((192..=216).contains(&h), "unexpected height {h}");
+        // 2560 * ((0.41 / 0.8064) / 2.30) * 1.20 ≈ 680 px wide x 212 px tall (with 0.15 curvature).
+        assert!((620..=700).contains(&w), "unexpected width {w}");
+        assert!((192..=224).contains(&h), "unexpected height {h}");
+    }
+
+    #[test]
+    fn normalize_overlay_eye_width_recovers_native_res_under_low_supersample() {
+        // At 20% global game supersampling (sqrt(0.20) ~= 0.4472), raw eye width ~1145 recovers
+        // exact 100% baseline (~2560) with no hidden multiplier stacked on top of `ppd_oversample`.
+        let eff_low_ss = normalize_overlay_eye_width(1145, Some(0.20), None);
+        let eff_100_ss = normalize_overlay_eye_width(2560, Some(1.00), Some(true));
+        assert!(
+            (eff_low_ss as i32 - eff_100_ss as i32).abs() <= 2,
+            "20% SS ({eff_low_ss}) should match 100% SS ({eff_100_ss})"
+        );
+        assert_eq!(eff_100_ss, 2560);
+
+        // High global supersampling (> 1.0, e.g. 200%) recovers 100% width instead of bloating.
+        let eff_high_ss = normalize_overlay_eye_width(3620, Some(2.0), Some(true));
+        assert!((eff_high_ss as i32 - 2560).abs() <= 2);
+
+        // Explicit `supersampleManualOverride = false` ignores a stale `supersampleScale`.
+        assert_eq!(
+            normalize_overlay_eye_width(2560, Some(0.20), Some(false)),
+            2560
+        );
+
+        // Continuous clamping below 0.10 (no discontinuity between 0.05 and 0.10).
+        let at_005 = normalize_overlay_eye_width(810, Some(0.05), None);
+        let at_010 = normalize_overlay_eye_width(810, Some(0.10), None);
+        assert_eq!(at_005, at_010);
+
+        // Zero, negative, NaN, and Inf inputs safely fall back to unscaled/0.
+        assert_eq!(normalize_overlay_eye_width(0, Some(0.20), None), 0);
+        assert_eq!(normalize_overlay_eye_width(2560, Some(0.0), None), 2560);
+        assert_eq!(normalize_overlay_eye_width(2560, Some(-0.5), None), 2560);
+        assert_eq!(normalize_overlay_eye_width(2560, Some(f32::NAN), None), 2560);
+        assert_eq!(
+            normalize_overlay_eye_width(2560, Some(f32::INFINITY), None),
+            2560
+        );
+    }
+
+    #[test]
+    fn curvature_increases_hmd_matched_resolution_proportionally() {
+        let flat = OverlayConfig {
+            curvature: 0.0,
+            ..OverlayConfig::default()
+        };
+        let curved = OverlayConfig {
+            curvature: 0.35,
+            ..flat.clone()
+        };
+
+        let (fw, fh) = compute_hmd_matched_resolution(2560, 2.30, &flat).unwrap();
+        let (cw, ch) = compute_hmd_matched_resolution(2560, 2.30, &curved).unwrap();
+        assert!(cw > fw, "curved ({cw}) should exceed flat ({fw})");
+        assert!(ch >= fh);
+
+        // Extreme curvature at close distance must stay finite and bounded.
+        let extreme = OverlayConfig {
+            curvature: 1.0,
+            position_meters: [0.0, 0.0, -0.20],
+            physical_width_meters: 2.0,
+            ..flat
+        };
+        let (ew, eh) = compute_hmd_matched_resolution(3456, 2.30, &extreme).unwrap();
+        assert!((512..=1280).contains(&ew));
+        assert!((160..=512).contains(&eh));
     }
 
     #[test]

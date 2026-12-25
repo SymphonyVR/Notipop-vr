@@ -226,10 +226,12 @@ pub(crate) fn apply_rounded_rect_alpha_mask_bytes(
     }
     let inner_x = cx - r;
     let inner_y = cy - r;
-    let r_outer = r + 0.5;
+    let r_outer = r + 0.85;
     let r_outer_sq = r_outer * r_outer;
-    let r_inner = (r - 0.5).max(0.0);
+    let r_inner = (r - 0.85).max(0.0);
     let r_inner_sq = r_inner * r_inner;
+    let r_sq = r * r;
+    const SUB: [f32; 4] = [-0.375, -0.125, 0.125, 0.375];
 
     let y_bands = [0..r_ceil, (h - r_ceil)..h];
     let x_bands = [0..r_ceil, (w - r_ceil)..w];
@@ -259,8 +261,25 @@ pub(crate) fn apply_rounded_rect_alpha_mask_bytes(
                     } else {
                         let a = raw[px_off + 3];
                         if a > 0 {
-                            let cov = (r_outer - d2.sqrt()).clamp(0.0, 1.0);
-                            raw[px_off + 3] = (f32::from(a) * cov + 0.5) as u8;
+                            let mut hits = 0.0_f32;
+                            for &sy in &SUB {
+                                let qy_s = (py + sy - cy).abs() - inner_y;
+                                let qy_s_pos = qy_s.max(0.0);
+                                let qy_s2 = qy_s_pos * qy_s_pos;
+                                for &sx in &SUB {
+                                    let qx_s = (px + sx - cx).abs() - inner_x;
+                                    let qx_s_pos = qx_s.max(0.0);
+                                    if qx_s_pos * qx_s_pos + qy_s2 <= r_sq {
+                                        hits += 1.0;
+                                    }
+                                }
+                            }
+                            if hits == 0.0 {
+                                raw[px_off..px_off + 4].fill(0);
+                            } else {
+                                let cov = hits * (1.0 / 16.0);
+                                raw[px_off + 3] = (f32::from(a) * cov + 0.5) as u8;
+                            }
                         }
                     }
                 }

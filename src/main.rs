@@ -275,7 +275,10 @@ fn sample_notification() -> (Notification, AppIcon) {
 }
 
 fn run_render_preview(config: &AppConfig, path: &Path) -> Result<(), String> {
-    let mut renderer = EmbeddedNotificationRenderer::new(&config.overlay);
+    // Export standalone PNG previews in straight alpha for standard viewers.
+    let mut preview_overlay = config.overlay.clone();
+    preview_overlay.premultiplied_alpha = false;
+    let mut renderer = EmbeddedNotificationRenderer::new(&preview_overlay);
     let (notif, icon) = sample_notification();
 
     // Warm pass + measured second pass so user sees both cold and warm times.
@@ -525,30 +528,36 @@ fn run_probe_steamvr(config: &AppConfig) -> Result<(), String> {
         );
 
         let mut overlay = SteamVrOverlay::new();
+        let mut probe_overlay = config.overlay.clone();
+        if overlay.prefers_premultiplied_overlay_alpha() {
+            probe_overlay.premultiplied_alpha = true;
+        }
         overlay
-            .try_connect(&config.overlay)
+            .try_connect(&probe_overlay)
             .map_err(|e| e.to_string())?;
 
-        let mut renderer = if config.overlay.auto_match_hmd_ppd
-            && let Some((hw, hh)) = overlay.recommended_overlay_resolution(&config.overlay)
+        let mut renderer = if probe_overlay.auto_match_hmd_ppd
+            && let Some((hw, hh)) = overlay.recommended_overlay_resolution(&probe_overlay)
         {
-            EmbeddedNotificationRenderer::new_for_hmd(hw, hh, &config.overlay)
+            EmbeddedNotificationRenderer::new_for_hmd(hw, hh, &probe_overlay)
         } else {
-            EmbeddedNotificationRenderer::new(&config.overlay)
+            EmbeddedNotificationRenderer::new(&probe_overlay)
         };
         let (notif, icon) = sample_notification();
         let (w, h) = renderer.dimensions();
         let rgba = renderer.render_notification(&notif, Some(&icon), SystemTime::now());
 
         overlay.submit_rgba8(w, h, rgba).map_err(|e| e.to_string())?;
-        overlay.set_alpha(config.overlay.opacity).map_err(|e| e.to_string())?;
+        overlay
+            .set_alpha(probe_overlay.opacity)
+            .map_err(|e| e.to_string())?;
         overlay.show().map_err(|e| e.to_string())?;
 
         println!(
             "SteamVR overlay active ({w}x{h}, {:.2} m wide, curvature {:.2}, CAS {:.2}). Displaying sample card for 6 seconds...",
-            config.overlay.physical_width_meters,
-            config.overlay.curvature,
-            config.overlay.sharpen_strength
+            probe_overlay.physical_width_meters,
+            probe_overlay.curvature,
+            probe_overlay.sharpen_strength
         );
         std::thread::sleep(Duration::from_secs(6));
         overlay.hide().map_err(|e| e.to_string())?;

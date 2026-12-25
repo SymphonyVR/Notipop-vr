@@ -24,7 +24,7 @@ use nexa_render_core::{
 };
 use nexa_render_cpu::{PreparedText, TexturePixelMirror, render_frame_with_background};
 
-use crate::config::{AppConfig, ListenerBackendMode, PrivacyMode};
+use crate::config::{AppConfig, ListenerBackendMode, PrivacyMode, TransitionStyle};
 use crate::platform::BackendStatus;
 use crate::ui::layout::PixelRect;
 use crate::vr::DashboardEvent;
@@ -40,8 +40,16 @@ const BG_TOP: [f32; 4] = [0.008, 0.012, 0.022, 1.0];
 const BG_BOTTOM: [f32; 4] = [0.005, 0.008, 0.014, 1.0];
 const CARD_RIM_TOP: [u8; 3] = [110, 138, 184];
 const CARD_RIM_BOTTOM: [u8; 3] = [44, 58, 82];
-/// Exact SDF rim blend weight at `outside = -0.5`, matching `swizzle_dashboard_sdf_span`.
-const DASHBOARD_STRAIGHT_RIM_WEIGHT: f32 = (0.85 / 1.35) * 0.55;
+/// Exact smoothstep rim blend weights matching `swizzle_dashboard_sdf_span`'s 4x4 SSAA edge average
+/// along the 2.1 px smooth bevel on straight borders (`[-1.0, 0.0]` and `[-2.0, -1.0]`).
+const DASHBOARD_STRAIGHT_RIM_WEIGHT: f32 = 0.456_18;
+const DASHBOARD_STRAIGHT_RIM_INNER_WEIGHT: f32 = 0.121_55;
+
+#[inline(always)]
+fn dashboard_sdf_rim_weight(outside: f32) -> f32 {
+    let t = ((outside + 2.1) / 2.1).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) * 0.55
+}
 
 const SURFACE_PANEL: [f32; 4] = [0.018, 0.026, 0.044, 1.0];
 const SURFACE_HOVER: [f32; 4] = [0.032, 0.048, 0.080, 1.0];
@@ -81,6 +89,7 @@ pub enum DashboardTab {
     #[default]
     Placement,
     Appearance,
+    Animation,
 }
 
 /// Unambiguous 4-state Apply / Save indicator displayed in the footer.
@@ -131,6 +140,7 @@ pub enum ControlId {
     // Tabs (always visible)
     TabPlacement,
     TabAppearance,
+    TabAnimation,
     // Placement sliders (6)
     SliderPosX,
     SliderPosY,
@@ -144,11 +154,14 @@ pub enum ControlId {
     PresetBottom,
     PresetBottomLeft,
     PresetBottomRight,
-    // Appearance sliders (5)
+    // Appearance sliders (4)
     SliderTextScale,
     SliderOpacity,
     SliderCurvature,
     SliderSharpness,
+    // Animation sliders (3)
+    SliderFadeIn,
+    SliderFadeOut,
     SliderDuration,
     // Appearance toggles (5)
     ToggleAutoPpd,
@@ -160,6 +173,14 @@ pub enum ControlId {
     BackendAuto,
     BackendWinRt,
     BackendWpnDb,
+    // Animation style selectors (6) & full-animation preview trigger (1)
+    AnimEntryFade,
+    AnimEntryPop,
+    AnimExitFade,
+    AnimExitPop,
+    AnimQueuedFade,
+    AnimQueuedPop,
+    AnimPreviewPlay,
     // Persistent footer buttons (5)
     FooterPreview,
     FooterRevert,
@@ -191,16 +212,21 @@ struct ButtonSpec {
 const MAX_SLIDER_ROWS: usize = 6;
 const MAX_SUB_BUTTONS: usize = 5;
 
-// Header tabs (y = 88..136).
+// Header tabs (y = 92..138).
 const TAB_PLACEMENT_BTN: ButtonSpec = ButtonSpec {
     id: ControlId::TabPlacement,
     label: "Placement & Size",
-    rect: PixelRect { x: 40, y: 92, w: 256, h: 46 },
+    rect: PixelRect { x: 40, y: 92, w: 260, h: 46 },
 };
 const TAB_APPEARANCE_BTN: ButtonSpec = ButtonSpec {
     id: ControlId::TabAppearance,
     label: "Appearance & Behavior",
-    rect: PixelRect { x: 308, y: 92, w: 296, h: 46 },
+    rect: PixelRect { x: 312, y: 92, w: 300, h: 46 },
+};
+const TAB_ANIMATION_BTN: ButtonSpec = ButtonSpec {
+    id: ControlId::TabAnimation,
+    label: "Animation",
+    rect: PixelRect { x: 624, y: 92, w: 204, h: 46 },
 };
 
 const fn slider_row(
@@ -262,13 +288,64 @@ const PLACEMENT_PRESETS: [ButtonSpec; 5] = [
     },
 ];
 
-const APPEARANCE_SLIDERS: [SliderSpec; 5] = [
+const APPEARANCE_SLIDERS: [SliderSpec; 4] = [
     slider_row(0, ControlId::SliderTextScale, "Text Scale", 0.80, 1.50, 0.05),
     slider_row(1, ControlId::SliderOpacity, "Opacity", 0.30, 1.00, 0.02),
     slider_row(2, ControlId::SliderCurvature, "Curvature", 0.00, 0.60, 0.01),
     slider_row(3, ControlId::SliderSharpness, "Sharpness (CAS)", 0.00, 1.00, 0.05),
-    slider_row(4, ControlId::SliderDuration, "Display Duration", 2.0, 15.0, 0.5),
 ];
+
+const ANIMATION_SLIDERS: [SliderSpec; 3] = [
+    slider_row(0, ControlId::SliderFadeIn, "In Duration", 0.0, 1000.0, 10.0),
+    slider_row(1, ControlId::SliderFadeOut, "Out Duration", 0.0, 1000.0, 10.0),
+    slider_row(2, ControlId::SliderDuration, "Display Duration", 2.0, 15.0, 0.5),
+];
+
+const ANIM_STYLE_LABELS: [(&str, PixelRect); 3] = [
+    ("Entry Style", PixelRect { x: 44, y: 376, w: 248, h: 36 }),
+    ("Exit Style", PixelRect { x: 44, y: 436, w: 248, h: 36 }),
+    ("Queued Style", PixelRect { x: 44, y: 496, w: 248, h: 36 }),
+];
+
+const ANIM_STYLE_BUTTONS: [ButtonSpec; 6] = [
+    ButtonSpec {
+        id: ControlId::AnimEntryFade,
+        label: "Fade",
+        rect: PixelRect { x: 312, y: 368, w: 164, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::AnimEntryPop,
+        label: "Pop",
+        rect: PixelRect { x: 488, y: 368, w: 164, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::AnimExitFade,
+        label: "Fade",
+        rect: PixelRect { x: 312, y: 428, w: 164, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::AnimExitPop,
+        label: "Pop",
+        rect: PixelRect { x: 488, y: 428, w: 164, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::AnimQueuedFade,
+        label: "Fade",
+        rect: PixelRect { x: 312, y: 488, w: 164, h: 46 },
+    },
+    ButtonSpec {
+        id: ControlId::AnimQueuedPop,
+        label: "Pop",
+        rect: PixelRect { x: 488, y: 488, w: 164, h: 46 },
+    },
+];
+
+const ANIM_PREVIEW_BTN: ButtonSpec = ButtonSpec {
+    id: ControlId::AnimPreviewPlay,
+    label: "Play Full Preview",
+    rect: PixelRect { x: 312, y: 554, w: 340, h: 48 },
+};
+const ANIM_PREVIEW_HINT_RECT: PixelRect = PixelRect { x: 676, y: 562, w: 304, h: 36 };
 
 const APPEARANCE_TOGGLES: [ButtonSpec; 5] = [
     ButtonSpec {
@@ -362,6 +439,8 @@ pub struct DashboardAction {
     pub preview_visual_changed: bool,
     /// `Preview` toggle flipped ON/OFF.
     pub preview_toggled: bool,
+    /// User clicked `Play Full Preview` / `Stop Preview` on the Animation tab.
+    pub animation_preview_toggled: bool,
     /// User released a slider after changing distance or GUI width (defer HMD PPD resize until up).
     pub hmd_resize_pending: bool,
     /// User clicked `Apply` (promote `staged` -> `active` in memory, zero disk write).
@@ -382,6 +461,8 @@ pub struct DashboardState {
     pub active: bool,
     pub tab: DashboardTab,
     pub preview_enabled: bool,
+    /// Whether the Animation tab is currently playing back a full In -> Hold -> Out preview.
+    pub animation_preview_playing: bool,
     pub last_save_error: bool,
     pub staged: AppConfig,
     /// Live OS notification backend availability & active fallback status.
@@ -398,6 +479,7 @@ impl DashboardState {
             active: false,
             tab: DashboardTab::Placement,
             preview_enabled: true,
+            animation_preview_playing: false,
             last_save_error: false,
             staged: initial.clone(),
             backend_status: BackendStatus::default(),
@@ -405,6 +487,16 @@ impl DashboardState {
             dragging: None,
             hmd_resize_dirty: false,
             needs_render: true,
+        }
+    }
+
+    /// Update the `Play Full Preview` / `Stop Preview` indicator cleanly from `NotificationApp`.
+    pub fn set_animation_preview_playing(&mut self, playing: bool) {
+        if self.animation_preview_playing != playing {
+            self.animation_preview_playing = playing;
+            if self.active && self.tab == DashboardTab::Animation {
+                self.needs_render = true;
+            }
         }
     }
 
@@ -560,6 +652,9 @@ impl DashboardState {
         if contains_f32(TAB_APPEARANCE_BTN.rect, x, y) {
             return Some(ControlId::TabAppearance);
         }
+        if contains_f32(TAB_ANIMATION_BTN.rect, x, y) {
+            return Some(ControlId::TabAnimation);
+        }
         for btn in FOOTER_BUTTONS {
             if contains_f32(btn.rect, x, y) {
                 return Some(btn.id);
@@ -595,6 +690,21 @@ impl DashboardState {
                     }
                 }
             }
+            DashboardTab::Animation => {
+                for s in ANIMATION_SLIDERS {
+                    if contains_f32(s.hit_rect, x, y) {
+                        return Some(s.id);
+                    }
+                }
+                for btn in ANIM_STYLE_BUTTONS {
+                    if contains_f32(btn.rect, x, y) {
+                        return Some(btn.id);
+                    }
+                }
+                if contains_f32(ANIM_PREVIEW_BTN.rect, x, y) {
+                    return Some(ControlId::AnimPreviewPlay);
+                }
+            }
         }
         None
     }
@@ -628,6 +738,9 @@ impl DashboardState {
             }
             ControlId::SliderCurvature => {
                 action.preview_xform_changed = true;
+                if self.staged.overlay.auto_match_hmd_ppd {
+                    self.hmd_resize_dirty = true;
+                }
             }
             ControlId::SliderPosX
             | ControlId::SliderPosY
@@ -650,14 +763,11 @@ impl DashboardState {
             }
             ControlId::SliderOpacity => {
                 action.preview_xform_changed = true;
-                if self.staged.overlay.premultiplied_alpha {
-                    action.preview_visual_changed = true;
-                }
             }
             ControlId::SliderTextScale | ControlId::SliderSharpness => {
                 action.preview_visual_changed = true;
             }
-            ControlId::SliderDuration => {}
+            ControlId::SliderDuration | ControlId::SliderFadeIn | ControlId::SliderFadeOut => {}
             _ => {}
         }
     }
@@ -678,6 +788,58 @@ impl DashboardState {
                     self.tab = DashboardTab::Appearance;
                     self.needs_render = true;
                 }
+            }
+            ControlId::TabAnimation => {
+                if self.tab != DashboardTab::Animation {
+                    self.tab = DashboardTab::Animation;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimEntryFade => {
+                if self.staged.overlay.entry_animation != TransitionStyle::Fade {
+                    self.staged.overlay.entry_animation = TransitionStyle::Fade;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimEntryPop => {
+                if self.staged.overlay.entry_animation != TransitionStyle::Pop {
+                    self.staged.overlay.entry_animation = TransitionStyle::Pop;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimExitFade => {
+                if self.staged.overlay.exit_animation != TransitionStyle::Fade {
+                    self.staged.overlay.exit_animation = TransitionStyle::Fade;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimExitPop => {
+                if self.staged.overlay.exit_animation != TransitionStyle::Pop {
+                    self.staged.overlay.exit_animation = TransitionStyle::Pop;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimQueuedFade => {
+                if self.staged.overlay.queued_transition != TransitionStyle::Fade {
+                    self.staged.overlay.queued_transition = TransitionStyle::Fade;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimQueuedPop => {
+                if self.staged.overlay.queued_transition != TransitionStyle::Pop {
+                    self.staged.overlay.queued_transition = TransitionStyle::Pop;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::AnimPreviewPlay => {
+                self.needs_render = true;
+                action.animation_preview_toggled = true;
             }
             ControlId::PresetTop => {
                 self.staged.overlay.position_meters = [0.0, 0.18, -0.85];
@@ -846,6 +1008,8 @@ fn is_slider(id: ControlId) -> bool {
             | ControlId::SliderOpacity
             | ControlId::SliderCurvature
             | ControlId::SliderSharpness
+            | ControlId::SliderFadeIn
+            | ControlId::SliderFadeOut
             | ControlId::SliderDuration
     )
 }
@@ -854,6 +1018,7 @@ fn slider_spec(id: ControlId) -> Option<&'static SliderSpec> {
     PLACEMENT_SLIDERS
         .iter()
         .chain(APPEARANCE_SLIDERS.iter())
+        .chain(ANIMATION_SLIDERS.iter())
         .find(|s| s.id == id)
 }
 
@@ -880,6 +1045,8 @@ fn read_slider_value(cfg: &AppConfig, id: ControlId) -> f32 {
         ControlId::SliderOpacity => cfg.overlay.opacity,
         ControlId::SliderCurvature => cfg.overlay.curvature,
         ControlId::SliderSharpness => cfg.overlay.sharpen_strength,
+        ControlId::SliderFadeIn => cfg.overlay.fade_in_ms as f32,
+        ControlId::SliderFadeOut => cfg.overlay.fade_out_ms as f32,
         ControlId::SliderDuration => (cfg.behavior.display_duration_ms as f32) / 1000.0,
         _ => 0.0,
     }
@@ -897,6 +1064,8 @@ fn write_slider_value(cfg: &mut AppConfig, id: ControlId, val: f32) {
         ControlId::SliderOpacity => cfg.overlay.opacity = val,
         ControlId::SliderCurvature => cfg.overlay.curvature = val,
         ControlId::SliderSharpness => cfg.overlay.sharpen_strength = val,
+        ControlId::SliderFadeIn => cfg.overlay.fade_in_ms = val.round().clamp(0.0, 1000.0) as u32,
+        ControlId::SliderFadeOut => cfg.overlay.fade_out_ms = val.round().clamp(0.0, 1000.0) as u32,
         ControlId::SliderDuration => {
             cfg.behavior.display_duration_ms = (val * 1000.0).round() as u64;
         }
@@ -925,6 +1094,10 @@ fn format_slider_value_into(id: ControlId, val: f32, out: &mut String) {
         }
         ControlId::SliderCurvature | ControlId::SliderSharpness => {
             let _ = write!(out, "{val:.2}");
+        }
+        ControlId::SliderFadeIn | ControlId::SliderFadeOut => {
+            let ms = val.round() as u32;
+            let _ = write!(out, "{ms} ms");
         }
         ControlId::SliderDuration => {
             let _ = write!(out, "{val:.1} s");
@@ -955,6 +1128,9 @@ pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
         && eq_f(ao.ppd_oversample, bo.ppd_oversample)
         && eq_f(ao.sharpen_strength, bo.sharpen_strength)
         && eq_f(ao.text_scale, bo.text_scale)
+        && ao.entry_animation == bo.entry_animation
+        && ao.exit_animation == bo.exit_animation
+        && ao.queued_transition == bo.queued_transition
         && ao.fade_in_ms == bo.fade_in_ms
         && ao.fade_out_ms == bo.fade_out_ms
         && a.behavior.display_duration_ms == b.behavior.display_duration_ms
@@ -982,6 +1158,10 @@ struct DashboardSnapshot {
     listener_backend: ListenerBackendMode,
     active_backend_mode: ListenerBackendMode,
     backend_status: BackendStatus,
+    entry_animation: TransitionStyle,
+    exit_animation: TransitionStyle,
+    queued_transition: TransitionStyle,
+    animation_preview_playing: bool,
     preview_enabled: bool,
     unapplied: bool,
     unsaved: bool,
@@ -1006,6 +1186,10 @@ impl Default for DashboardSnapshot {
             listener_backend: ListenerBackendMode::Auto,
             active_backend_mode: ListenerBackendMode::Auto,
             backend_status: BackendStatus::default(),
+            entry_animation: TransitionStyle::Fade,
+            exit_animation: TransitionStyle::Pop,
+            queued_transition: TransitionStyle::Fade,
+            animation_preview_playing: false,
             preview_enabled: true,
             unapplied: false,
             unsaved: false,
@@ -1031,7 +1215,7 @@ pub struct DashboardRenderer {
     status_text_node: RenderNodeId,
     status_text_run: TextRunHandle,
 
-    tab_nodes: [RenderNodeId; 2],
+    tab_nodes: [RenderNodeId; 3],
     slider_track_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
     slider_fill_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
     slider_thumb_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
@@ -1050,6 +1234,14 @@ pub struct DashboardRenderer {
     backend_btn_text_nodes: [RenderNodeId; 3],
     backend_btn_runs: [TextRunHandle; 3],
 
+    anim_label_nodes: [RenderNodeId; 3],
+    anim_btn_nodes: [RenderNodeId; 6],
+    anim_btn_text_nodes: [RenderNodeId; 6],
+    anim_preview_btn_node: RenderNodeId,
+    anim_preview_btn_text_node: RenderNodeId,
+    anim_preview_btn_run: TextRunHandle,
+    anim_preview_hint_node: RenderNodeId,
+
     footer_btn_nodes: [RenderNodeId; 5],
     footer_btn_runs: [TextRunHandle; 5],
 
@@ -1059,6 +1251,7 @@ pub struct DashboardRenderer {
     damage: Vec<DamageRect>,
     scratch_val: String,
     prev: DashboardSnapshot,
+    premultiplied: bool,
 }
 
 impl Default for DashboardRenderer {
@@ -1068,7 +1261,14 @@ impl Default for DashboardRenderer {
 }
 
 impl DashboardRenderer {
+    /// Construct a straight-alpha dashboard renderer (suitable for PNG export and previews).
     pub fn new() -> Self {
+        Self::new_with_alpha(false)
+    }
+
+    /// Construct a dashboard renderer emitting either premultiplied RGBA8 (recommended for
+    /// SteamVR mipmapped overlays with `IsPremultiplied = true`) or straight RGBA8.
+    pub fn new_with_alpha(premultiplied: bool) -> Self {
         let mut world = RenderWorld::new();
         let pixel_count = (DASHBOARD_WIDTH as usize) * (DASHBOARD_HEIGHT as usize);
 
@@ -1180,6 +1380,7 @@ impl DashboardRenderer {
         let tab_nodes = [
             create_button_node(&mut world, TAB_PLACEMENT_BTN, 20),
             create_button_node(&mut world, TAB_APPEARANCE_BTN, 24),
+            create_button_node(&mut world, TAB_ANIMATION_BTN, 28),
         ];
 
         // Slider rows (max 6 slots reused cleanly across both tabs).
@@ -1278,6 +1479,94 @@ impl DashboardRenderer {
             world.create_text_run(Arc::from(BACKEND_BUTTONS[i].label))
         });
 
+        // Animation tab style selector rows & full-animation preview button.
+        let anim_label_nodes: [RenderNodeId; 3] = std::array::from_fn(|i| {
+            let (label, rect) = ANIM_STYLE_LABELS[i];
+            let node = world.create_node(spatial_from_rect(rect, false));
+            let run = world.create_text_run(Arc::from(label));
+            world.set_text(
+                node,
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 22.0,
+                        color: TEXT_PRIMARY,
+                        alignment: TextAlign::Left,
+                    },
+                    paint_key: PaintKey { order: 205 + i as u64, layer: 0 },
+                },
+            );
+            node
+        });
+        let anim_btn_nodes: [RenderNodeId; 6] = std::array::from_fn(|i| {
+            world.create_node(spatial_from_rect(ANIM_STYLE_BUTTONS[i].rect, false))
+        });
+        let anim_btn_text_nodes: [RenderNodeId; 6] = std::array::from_fn(|i| {
+            let r = ANIM_STYLE_BUTTONS[i].rect;
+            let node = world.create_node(spatial_from_rect(
+                PixelRect {
+                    x: r.x + 8,
+                    y: r.y + 4,
+                    w: r.w - 16,
+                    h: r.h - 14,
+                },
+                false,
+            ));
+            let run = world.create_text_run(Arc::from(ANIM_STYLE_BUTTONS[i].label));
+            world.set_text(
+                node,
+                TextInstance {
+                    run,
+                    style: TextStyle {
+                        font_size: 19.0,
+                        color: TEXT_PRIMARY,
+                        alignment: TextAlign::Center,
+                    },
+                    paint_key: PaintKey { order: 215 + i as u64, layer: 0 },
+                },
+            );
+            node
+        });
+        let anim_preview_btn_node =
+            world.create_node(spatial_from_rect(ANIM_PREVIEW_BTN.rect, false));
+        let anim_preview_btn_text_node = world.create_node(spatial_from_rect(
+            PixelRect {
+                x: ANIM_PREVIEW_BTN.rect.x + 8,
+                y: ANIM_PREVIEW_BTN.rect.y + 4,
+                w: ANIM_PREVIEW_BTN.rect.w - 16,
+                h: ANIM_PREVIEW_BTN.rect.h - 14,
+            },
+            false,
+        ));
+        let anim_preview_btn_run = world.create_text_run(Arc::from(ANIM_PREVIEW_BTN.label));
+        world.set_text(
+            anim_preview_btn_text_node,
+            TextInstance {
+                run: anim_preview_btn_run,
+                style: TextStyle {
+                    font_size: 20.0,
+                    color: TEXT_PRIMARY,
+                    alignment: TextAlign::Center,
+                },
+                paint_key: PaintKey { order: 224, layer: 0 },
+            },
+        );
+        let anim_preview_hint_node =
+            world.create_node(spatial_from_rect(ANIM_PREVIEW_HINT_RECT, false));
+        let anim_preview_hint_run = world.create_text_run(Arc::from("Plays In -> Hold -> Out"));
+        world.set_text(
+            anim_preview_hint_node,
+            TextInstance {
+                run: anim_preview_hint_run,
+                style: TextStyle {
+                    font_size: 17.0,
+                    color: TEXT_MUTED,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 225, layer: 0 },
+            },
+        );
+
         // Persistent footer buttons.
         let footer_btn_nodes: [RenderNodeId; 5] = std::array::from_fn(|i| {
             world.create_node(spatial_from_rect(FOOTER_BUTTONS[i].rect, true))
@@ -1303,7 +1592,7 @@ impl DashboardRenderer {
                         color: TEXT_PRIMARY,
                         alignment: TextAlign::Center,
                     },
-                    paint_key: PaintKey { order: 220 + i as u64, layer: 0 },
+                    paint_key: PaintKey { order: 235 + i as u64, layer: 0 },
                 },
             );
             run
@@ -1339,6 +1628,13 @@ impl DashboardRenderer {
             backend_btn_nodes,
             backend_btn_text_nodes,
             backend_btn_runs,
+            anim_label_nodes,
+            anim_btn_nodes,
+            anim_btn_text_nodes,
+            anim_preview_btn_node,
+            anim_preview_btn_text_node,
+            anim_preview_btn_run,
+            anim_preview_hint_node,
             footer_btn_nodes,
             footer_btn_runs,
             cpu_words: vec![0u32; pixel_count],
@@ -1346,6 +1642,7 @@ impl DashboardRenderer {
             damage: Vec::with_capacity(24),
             scratch_val: String::with_capacity(64),
             prev: DashboardSnapshot::default(),
+            premultiplied,
         }
     }
 
@@ -1358,6 +1655,11 @@ impl DashboardRenderer {
     ) -> &[u8] {
         let _ = self.render_inner(state, active, saved, target_res);
         &self.rgba_out
+    }
+
+    /// Return the previously rendered RGBA8 frame without re-running layout or rasterization.
+    pub fn cached_rgba(&self) -> Option<&[u8]> {
+        self.prev.valid.then_some(&self.rgba_out)
     }
 
     /// Render only if at least one control visually changed; returns `None` when no
@@ -1393,9 +1695,14 @@ impl DashboardRenderer {
         let listener_backend = state.staged.behavior.listener_backend;
         let active_backend_mode = active.behavior.listener_backend;
         let backend_status = state.backend_status;
+        let entry_animation = state.staged.overlay.entry_animation;
+        let exit_animation = state.staged.overlay.exit_animation;
+        let queued_transition = state.staged.overlay.queued_transition;
+        let anim_playing = state.animation_preview_playing;
         let sliders: &[SliderSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_SLIDERS,
             DashboardTab::Appearance => &APPEARANCE_SLIDERS,
+            DashboardTab::Animation => &ANIMATION_SLIDERS,
         };
         let mut slider_vals = [0.0f32; MAX_SLIDER_ROWS];
         for (i, spec) in sliders.iter().enumerate() {
@@ -1450,6 +1757,7 @@ impl DashboardRenderer {
         let tab_specs = [
             (TAB_PLACEMENT_BTN, state.tab == DashboardTab::Placement),
             (TAB_APPEARANCE_BTN, state.tab == DashboardTab::Appearance),
+            (TAB_ANIMATION_BTN, state.tab == DashboardTab::Animation),
         ];
         for (i, (spec, is_selected)) in tab_specs.iter().enumerate() {
             let now_hov = hovered == Some(spec.id);
@@ -1606,6 +1914,7 @@ impl DashboardRenderer {
         let sub_buttons: &[ButtonSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_PRESETS,
             DashboardTab::Appearance => &APPEARANCE_TOGGLES,
+            DashboardTab::Animation => &[],
         };
         for i in 0..MAX_SUB_BUTTONS {
             if let Some(spec) = sub_buttons.get(i) {
@@ -1823,7 +2132,7 @@ impl DashboardRenderer {
                     }
                 }
             }
-            DashboardTab::Placement if full_frame => {
+            DashboardTab::Placement | DashboardTab::Animation if full_frame => {
                 self.world.update_node(
                     self.backend_label_node,
                     spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
@@ -1839,7 +2148,159 @@ impl DashboardRenderer {
                     );
                 }
             }
-            DashboardTab::Placement => {}
+            DashboardTab::Placement | DashboardTab::Animation => {}
+        }
+
+        // 4c. Update Animation tab style selectors & full-animation preview button.
+        match state.tab {
+            DashboardTab::Animation => {
+                if full_frame {
+                    for (i, &(_, rect)) in ANIM_STYLE_LABELS.iter().enumerate() {
+                        self.world
+                            .update_node(self.anim_label_nodes[i], spatial_from_rect(rect, true));
+                    }
+                    self.world.update_node(
+                        self.anim_preview_hint_node,
+                        spatial_from_rect(ANIM_PREVIEW_HINT_RECT, true),
+                    );
+                }
+                for (i, spec) in ANIM_STYLE_BUTTONS.iter().enumerate() {
+                    let (selected, prev_selected) = match spec.id {
+                        ControlId::AnimEntryFade => (
+                            entry_animation == TransitionStyle::Fade,
+                            self.prev.entry_animation == TransitionStyle::Fade,
+                        ),
+                        ControlId::AnimEntryPop => (
+                            entry_animation == TransitionStyle::Pop,
+                            self.prev.entry_animation == TransitionStyle::Pop,
+                        ),
+                        ControlId::AnimExitFade => (
+                            exit_animation == TransitionStyle::Fade,
+                            self.prev.exit_animation == TransitionStyle::Fade,
+                        ),
+                        ControlId::AnimExitPop => (
+                            exit_animation == TransitionStyle::Pop,
+                            self.prev.exit_animation == TransitionStyle::Pop,
+                        ),
+                        ControlId::AnimQueuedFade => (
+                            queued_transition == TransitionStyle::Fade,
+                            self.prev.queued_transition == TransitionStyle::Fade,
+                        ),
+                        ControlId::AnimQueuedPop => (
+                            queued_transition == TransitionStyle::Pop,
+                            self.prev.queued_transition == TransitionStyle::Pop,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let now_hov = hovered == Some(spec.id);
+                    let prev_hov = self.prev.hovered == Some(spec.id);
+                    if !full_frame && selected == prev_selected && now_hov == prev_hov {
+                        continue;
+                    }
+                    self.world
+                        .update_node(self.anim_btn_nodes[i], spatial_from_rect(spec.rect, true));
+                    self.world.set_panel(
+                        self.anim_btn_nodes[i],
+                        if selected {
+                            gradient_panel(
+                                if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                                if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                                10.0,
+                                208 + i as u64,
+                                Some(BORDER_ACTIVE),
+                            )
+                        } else {
+                            solid_panel(
+                                if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                                10.0,
+                                208 + i as u64,
+                                Some(if now_hov { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                            )
+                        },
+                    );
+                    let text_rect = PixelRect {
+                        x: spec.rect.x + 8,
+                        y: spec.rect.y + 4,
+                        w: spec.rect.w - 16,
+                        h: spec.rect.h - 14,
+                    };
+                    self.world
+                        .update_node(self.anim_btn_text_nodes[i], spatial_from_rect(text_rect, true));
+                    if !full_frame {
+                        self.damage.push(padded_damage(spec.rect, 4));
+                    }
+                }
+
+                let play_hov = hovered == Some(ControlId::AnimPreviewPlay);
+                let prev_play_hov = self.prev.hovered == Some(ControlId::AnimPreviewPlay);
+                if full_frame
+                    || play_hov != prev_play_hov
+                    || anim_playing != self.prev.animation_preview_playing
+                {
+                    self.world.update_node(
+                        self.anim_preview_btn_node,
+                        spatial_from_rect(ANIM_PREVIEW_BTN.rect, true),
+                    );
+                    self.world.set_panel(
+                        self.anim_preview_btn_node,
+                        if anim_playing {
+                            gradient_panel(
+                                if play_hov { SAVE_HOVER_TOP } else { SAVE_TOP },
+                                if play_hov { SAVE_HOVER_BOTTOM } else { SAVE_BOTTOM },
+                                10.0,
+                                223,
+                                Some([0.28, 0.90, 0.56, 0.90]),
+                            )
+                        } else {
+                            gradient_panel(
+                                if play_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                                if play_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                                10.0,
+                                223,
+                                Some(BORDER_ACTIVE),
+                            )
+                        },
+                    );
+                    self.world.update_node(
+                        self.anim_preview_btn_text_node,
+                        spatial_from_rect(
+                            PixelRect {
+                                x: ANIM_PREVIEW_BTN.rect.x + 8,
+                                y: ANIM_PREVIEW_BTN.rect.y + 4,
+                                w: ANIM_PREVIEW_BTN.rect.w - 16,
+                                h: ANIM_PREVIEW_BTN.rect.h - 14,
+                            },
+                            true,
+                        ),
+                    );
+                    set_text_run_if_changed(
+                        &mut self.world,
+                        self.anim_preview_btn_run,
+                        if anim_playing {
+                            "Stop Preview"
+                        } else {
+                            "Play Full Preview"
+                        },
+                    );
+                    if !full_frame {
+                        self.damage.push(padded_damage(ANIM_PREVIEW_BTN.rect, 4));
+                    }
+                }
+            }
+            DashboardTab::Placement | DashboardTab::Appearance if full_frame => {
+                let hidden = spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false);
+                for &n in &self.anim_label_nodes {
+                    self.world.update_node(n, hidden);
+                }
+                for i in 0..6 {
+                    self.world.update_node(self.anim_btn_nodes[i], hidden);
+                    self.world.update_node(self.anim_btn_text_nodes[i], hidden);
+                }
+                self.world.update_node(self.anim_preview_btn_node, hidden);
+                self.world.update_node(self.anim_preview_btn_text_node, hidden);
+                self.world.update_node(self.anim_preview_hint_node, hidden);
+            }
+            DashboardTab::Placement | DashboardTab::Appearance => {}
         }
 
         // 5. Update persistent footer buttons.
@@ -1857,7 +2318,7 @@ impl DashboardRenderer {
             if !full_frame && now_hov == prev_hov && !btn_state_changed {
                 continue;
             }
-            let order = 200 + i as u64;
+            let order = 228 + i as u64;
             let panel = match spec.id {
                 ControlId::FooterPreview if state.preview_enabled => gradient_panel(
                     if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
@@ -1933,9 +2394,14 @@ impl DashboardRenderer {
         );
 
         if full_frame {
-            swizzle_dashboard_rounded_rgba8(&self.cpu_words, &mut self.rgba_out);
+            swizzle_dashboard_rounded_rgba8(&self.cpu_words, &mut self.rgba_out, self.premultiplied);
         } else {
-            swizzle_dashboard_damage_rects(&self.cpu_words, &mut self.rgba_out, &self.damage);
+            swizzle_dashboard_damage_rects(
+                &self.cpu_words,
+                &mut self.rgba_out,
+                &self.damage,
+                self.premultiplied,
+            );
         }
 
         self.prev = DashboardSnapshot {
@@ -1953,6 +2419,10 @@ impl DashboardRenderer {
             listener_backend,
             active_backend_mode,
             backend_status,
+            entry_animation,
+            exit_animation,
+            queued_transition,
+            animation_preview_playing: anim_playing,
             preview_enabled: state.preview_enabled,
             unapplied,
             unsaved,
@@ -2104,7 +2574,12 @@ fn padded_damage(r: PixelRect, pad: u32) -> DamageRect {
 /// slider drags, status updates, and footer hovers). Uses exact 2 px rim + 4 corner SDF-box
 /// exclusion so header/footer interior rects stay on the fast path; falls back safely to full
 /// rounded-card swizzle if any rect ever touches the outer rim or rounded corners.
-fn swizzle_dashboard_damage_rects(words: &[u32], out: &mut [u8], rects: &[DamageRect]) {
+fn swizzle_dashboard_damage_rects(
+    words: &[u32],
+    out: &mut [u8],
+    rects: &[DamageRect],
+    premultiplied: bool,
+) {
     let w = DASHBOARD_WIDTH as usize;
     let card_l = CARD_PAD as i32;
     let card_t = CARD_PAD as i32;
@@ -2131,7 +2606,7 @@ fn swizzle_dashboard_damage_rects(words: &[u32], out: &mut [u8], rects: &[Damage
         let touches_rim = x0 < rim_l || y0 < rim_t || x1 > rim_r || y1 > rim_b;
         let touches_corner = (x0 < corner_l || x1 > corner_r) && (y0 < corner_t || y1 > corner_b);
         if touches_rim || touches_corner {
-            swizzle_dashboard_rounded_rgba8(words, out);
+            swizzle_dashboard_rounded_rgba8(words, out, premultiplied);
             return;
         }
     }
@@ -2150,6 +2625,7 @@ fn swizzle_dashboard_damage_rects(words: &[u32], out: &mut [u8], rects: &[Damage
             swizzle_dashboard_interior_span(
                 &words[row_word_off + x0..row_word_off + x1],
                 &mut out[row_out_off + x0 * 4..row_out_off + x1 * 4],
+                premultiplied,
             );
         }
     }
@@ -2157,7 +2633,7 @@ fn swizzle_dashboard_damage_rects(words: &[u32], out: &mut [u8], rects: &[Damage
 
 /// Fast corner-only rounded-card RGBA8 swizzle (mirrors `render.rs`: ~8.4x fewer `hypot()` calls
 /// and `as_chunks_mut::<4>()` autovectorizable interior spans).
-fn swizzle_dashboard_rounded_rgba8(words: &[u32], out: &mut [u8]) {
+fn swizzle_dashboard_rounded_rgba8(words: &[u32], out: &mut [u8], premultiplied: bool) {
     let w = DASHBOARD_WIDTH as usize;
     let h = DASHBOARD_HEIGHT as usize;
     let card_l = CARD_PAD as usize;
@@ -2188,12 +2664,15 @@ fn swizzle_dashboard_rounded_rgba8(words: &[u32], out: &mut [u8]) {
 
         let is_interior_row = y >= card_t + r_ceil && y < card_b - r_ceil;
         if is_interior_row {
-            swizzle_dashboard_border_px(words[row_word_off + card_l], border_r, border_g, border_b, &mut out[row_out_off + card_l * 4..row_out_off + (card_l + 1) * 4]);
+            swizzle_dashboard_border_px(words[row_word_off + card_l], border_r, border_g, border_b, DASHBOARD_STRAIGHT_RIM_WEIGHT, premultiplied, &mut out[row_out_off + card_l * 4..row_out_off + (card_l + 1) * 4]);
+            swizzle_dashboard_border_px(words[row_word_off + card_l + 1], border_r, border_g, border_b, DASHBOARD_STRAIGHT_RIM_INNER_WEIGHT, premultiplied, &mut out[row_out_off + (card_l + 1) * 4..row_out_off + (card_l + 2) * 4]);
             swizzle_dashboard_interior_span(
-                &words[row_word_off + card_l + 1..row_word_off + card_r - 1],
-                &mut out[row_out_off + (card_l + 1) * 4..row_out_off + (card_r - 1) * 4],
+                &words[row_word_off + card_l + 2..row_word_off + card_r - 2],
+                &mut out[row_out_off + (card_l + 2) * 4..row_out_off + (card_r - 2) * 4],
+                premultiplied,
             );
-            swizzle_dashboard_border_px(words[row_word_off + card_r - 1], border_r, border_g, border_b, &mut out[row_out_off + (card_r - 1) * 4..row_out_off + card_r * 4]);
+            swizzle_dashboard_border_px(words[row_word_off + card_r - 2], border_r, border_g, border_b, DASHBOARD_STRAIGHT_RIM_INNER_WEIGHT, premultiplied, &mut out[row_out_off + (card_r - 2) * 4..row_out_off + (card_r - 1) * 4]);
+            swizzle_dashboard_border_px(words[row_word_off + card_r - 1], border_r, border_g, border_b, DASHBOARD_STRAIGHT_RIM_WEIGHT, premultiplied, &mut out[row_out_off + (card_r - 1) * 4..row_out_off + card_r * 4]);
             continue;
         }
 
@@ -2203,39 +2682,128 @@ fn swizzle_dashboard_rounded_rgba8(words: &[u32], out: &mut [u8]) {
         let mid_start = card_l + r_ceil;
         let mid_end = card_r - r_ceil;
 
-        if !in_vertical_border && mid_start < mid_end {
-            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..mid_start, cx, half_w, r, qy, border_r, border_g, border_b);
-            swizzle_dashboard_interior_span(
-                &words[row_word_off + mid_start..row_word_off + mid_end],
-                &mut out[row_out_off + mid_start * 4..row_out_off + mid_end * 4],
-            );
-            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, mid_end..card_r, cx, half_w, r, qy, border_r, border_g, border_b);
+        if mid_start < mid_end {
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..mid_start, cx, half_w, r, qy, border_r, border_g, border_b, premultiplied);
+            if in_vertical_border && (y == card_t || y + 1 == card_b) {
+                for x in mid_start..mid_end {
+                    swizzle_dashboard_border_px(
+                        words[row_word_off + x],
+                        border_r,
+                        border_g,
+                        border_b,
+                        DASHBOARD_STRAIGHT_RIM_WEIGHT,
+                        premultiplied,
+                        &mut out[row_out_off + x * 4..row_out_off + (x + 1) * 4],
+                    );
+                }
+            } else if in_vertical_border && (y == card_t + 1 || y + 2 == card_b) {
+                for x in mid_start..mid_end {
+                    swizzle_dashboard_border_px(
+                        words[row_word_off + x],
+                        border_r,
+                        border_g,
+                        border_b,
+                        DASHBOARD_STRAIGHT_RIM_INNER_WEIGHT,
+                        premultiplied,
+                        &mut out[row_out_off + x * 4..row_out_off + (x + 1) * 4],
+                    );
+                }
+            } else {
+                swizzle_dashboard_interior_span(
+                    &words[row_word_off + mid_start..row_word_off + mid_end],
+                    &mut out[row_out_off + mid_start * 4..row_out_off + mid_end * 4],
+                    premultiplied,
+                );
+            }
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, mid_end..card_r, cx, half_w, r, qy, border_r, border_g, border_b, premultiplied);
         } else {
-            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..card_r, cx, half_w, r, qy, border_r, border_g, border_b);
+            swizzle_dashboard_sdf_span(words, out, row_word_off, row_out_off, card_l..card_r, cx, half_w, r, qy, border_r, border_g, border_b, premultiplied);
         }
     }
     out[card_b * w * 4..].fill(0);
+    // 1 px straight-alpha edge-color bleed immediately outside the entire card perimeter
+    // (straight edges and all 8 rounded-corner tangent junctions) wherever adjacent alpha > 0.
+    // Premultiplied alpha keeps exterior pixels strictly [0, 0, 0, 0] for exact mipmap filtering.
+    if !premultiplied {
+        let top_dst = (card_t - 1) * w * 4;
+        let top_src = card_t * w * 4;
+        let bot_dst = card_b * w * 4;
+        let bot_src = (card_b - 1) * w * 4;
+        for x in card_l..card_r {
+            if out[top_src + x * 4 + 3] > 0 {
+                let off = top_dst + x * 4;
+                out[off..off + 4].copy_from_slice(&[CARD_RIM_TOP[0], CARD_RIM_TOP[1], CARD_RIM_TOP[2], 0]);
+            }
+            if out[bot_src + x * 4 + 3] > 0 {
+                let off = bot_dst + x * 4;
+                out[off..off + 4].copy_from_slice(&[CARD_RIM_BOTTOM[0], CARD_RIM_BOTTOM[1], CARD_RIM_BOTTOM[2], 0]);
+            }
+        }
+        let inv_h = 1.0 / (card_b - card_t) as f32;
+        for y in card_t..card_b {
+            let v_t = (y - card_t) as f32 * inv_h;
+            let br = (CARD_RIM_TOP[0] as f32 + (CARD_RIM_BOTTOM[0] as f32 - CARD_RIM_TOP[0] as f32) * v_t + 0.5) as u8;
+            let bg = (CARD_RIM_TOP[1] as f32 + (CARD_RIM_BOTTOM[1] as f32 - CARD_RIM_TOP[1] as f32) * v_t + 0.5) as u8;
+            let bb = (CARD_RIM_TOP[2] as f32 + (CARD_RIM_BOTTOM[2] as f32 - CARD_RIM_TOP[2] as f32) * v_t + 0.5) as u8;
+            let row_off = y * w * 4;
+            if out[row_off + card_l * 4 + 3] > 0 {
+                let off = row_off + (card_l - 1) * 4;
+                out[off..off + 4].copy_from_slice(&[br, bg, bb, 0]);
+            }
+            if out[row_off + (card_r - 1) * 4 + 3] > 0 {
+                let off = row_off + card_r * 4;
+                out[off..off + 4].copy_from_slice(&[br, bg, bb, 0]);
+            }
+        }
+    }
 }
 
 #[inline]
-fn swizzle_dashboard_interior_span(src: &[u32], dst: &mut [u8]) {
-    for (&word, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-        px[0] = ((word >> 16) & 0xFF) as u8;
-        px[1] = ((word >> 8) & 0xFF) as u8;
-        px[2] = (word & 0xFF) as u8;
-        px[3] = 248;
+fn swizzle_dashboard_interior_span(src: &[u32], dst: &mut [u8], premultiplied: bool) {
+    if premultiplied {
+        for (&word, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+            let r8 = ((word >> 16) & 0xFF) as u16;
+            let g8 = ((word >> 8) & 0xFF) as u16;
+            let b8 = (word & 0xFF) as u16;
+            px[0] = ((r8 * 248 + 127) / 255) as u8;
+            px[1] = ((g8 * 248 + 127) / 255) as u8;
+            px[2] = ((b8 * 248 + 127) / 255) as u8;
+            px[3] = 248;
+        }
+    } else {
+        for (&word, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+            px[0] = ((word >> 16) & 0xFF) as u8;
+            px[1] = ((word >> 8) & 0xFF) as u8;
+            px[2] = (word & 0xFF) as u8;
+            px[3] = 248;
+        }
     }
 }
 
 #[inline(always)]
-fn swizzle_dashboard_border_px(word: u32, br: f32, bg: f32, bb: f32, px: &mut [u8]) {
-    let inv = 1.0 - DASHBOARD_STRAIGHT_RIM_WEIGHT;
-    px[0] = (((word >> 16) & 0xFF) as f32 * inv + br * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
-        .clamp(0.0, 255.0) as u8;
-    px[1] = (((word >> 8) & 0xFF) as f32 * inv + bg * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
-        .clamp(0.0, 255.0) as u8;
-    px[2] = ((word & 0xFF) as f32 * inv + bb * DASHBOARD_STRAIGHT_RIM_WEIGHT + 0.5)
-        .clamp(0.0, 255.0) as u8;
+fn swizzle_dashboard_border_px(
+    word: u32,
+    br: f32,
+    bg: f32,
+    bb: f32,
+    weight: f32,
+    premultiplied: bool,
+    px: &mut [u8],
+) {
+    let inv = 1.0 - weight;
+    let r = ((word >> 16) & 0xFF) as f32 * inv + br * weight;
+    let g = ((word >> 8) & 0xFF) as f32 * inv + bg * weight;
+    let b = (word & 0xFF) as f32 * inv + bb * weight;
+    if premultiplied {
+        const A: f32 = 248.0 / 255.0;
+        px[0] = (r * A + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (g * A + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (b * A + 0.5).clamp(0.0, 255.0) as u8;
+    } else {
+        px[0] = (r + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (g + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (b + 0.5).clamp(0.0, 255.0) as u8;
+    }
     px[3] = 248;
 }
 
@@ -2253,30 +2821,88 @@ fn swizzle_dashboard_sdf_span(
     border_r: f32,
     border_g: f32,
     border_b: f32,
+    premultiplied: bool,
 ) {
+    const SUB: [f32; 4] = [-0.375, -0.125, 0.125, 0.375];
+    let hw_r = half_w - r;
     for x in xs {
         let px = x as f32 + 0.5;
-        let qx = (px - cx).abs() - (half_w - r);
-        let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+        let qx = (px - cx).abs() - hw_r;
+        let qx_p = qx.max(0.0);
+        let qy_p = qy.max(0.0);
+        let outside_c = (qx_p * qx_p + qy_p * qy_p).sqrt() + qx.max(qy).min(0.0) - r;
         let off = row_out_off + x * 4;
-        if outside >= 0.5 {
-            out[off..off + 4].fill(0);
+        if outside_c >= 0.85 {
+            if !premultiplied && outside_c < 2.35 {
+                out[off] = (border_r + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 1] = (border_g + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 2] = (border_b + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 3] = 0;
+            } else {
+                out[off..off + 4].fill(0);
+            }
             continue;
         }
-        let cov = (0.5 - outside).clamp(0.0, 1.0);
         let word = words[row_word_off + x];
-        let mut r8 = ((word >> 16) & 0xFF) as f32;
-        let mut g8 = ((word >> 8) & 0xFF) as f32;
-        let mut b8 = (word & 0xFF) as f32;
-        if outside > -1.35 {
-            let rim = ((outside + 1.35) / 1.35).clamp(0.0, 1.0) * 0.55;
-            r8 = r8 * (1.0 - rim) + border_r * rim;
-            g8 = g8 * (1.0 - rim) + border_g * rim;
-            b8 = b8 * (1.0 - rim) + border_b * rim;
+        let src_r = ((word >> 16) & 0xFF) as f32;
+        let src_g = ((word >> 8) & 0xFF) as f32;
+        let src_b = (word & 0xFF) as f32;
+        if outside_c <= -2.65 {
+            if premultiplied {
+                const A: f32 = 248.0 / 255.0;
+                out[off] = (src_r * A + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 1] = (src_g * A + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 2] = (src_b * A + 0.5).clamp(0.0, 255.0) as u8;
+            } else {
+                out[off] = src_r as u8;
+                out[off + 1] = src_g as u8;
+                out[off + 2] = src_b as u8;
+            }
+            out[off + 3] = 248;
+            continue;
         }
-        out[off] = (r8 + 0.5).clamp(0.0, 255.0) as u8;
-        out[off + 1] = (g8 + 0.5).clamp(0.0, 255.0) as u8;
-        out[off + 2] = (b8 + 0.5).clamp(0.0, 255.0) as u8;
+        let mut cov_sum = 0.0_f32;
+        let mut rim_sum = 0.0_f32;
+        for &sy in &SUB {
+            let qy_s = qy + sy;
+            let qy_sp = qy_s.max(0.0);
+            let qy_sp2 = qy_sp * qy_sp;
+            for &sx in &SUB {
+                let qx_s = (px + sx - cx).abs() - hw_r;
+                let qx_sp = qx_s.max(0.0);
+                let o = (qx_sp * qx_sp + qy_sp2).sqrt() + qx_s.max(qy_s).min(0.0) - r;
+                if o < 0.0 {
+                    cov_sum += 1.0;
+                    rim_sum += dashboard_sdf_rim_weight(o);
+                }
+            }
+        }
+        if cov_sum == 0.0 {
+            if !premultiplied {
+                out[off] = (border_r + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 1] = (border_g + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 2] = (border_b + 0.5).clamp(0.0, 255.0) as u8;
+                out[off + 3] = 0;
+            } else {
+                out[off..off + 4].fill(0);
+            }
+            continue;
+        }
+        let cov = cov_sum * (1.0 / 16.0);
+        let rim = (rim_sum / cov_sum).clamp(0.0, 1.0);
+        let r8 = src_r * (1.0 - rim) + border_r * rim;
+        let g8 = src_g * (1.0 - rim) + border_g * rim;
+        let b8 = src_b * (1.0 - rim) + border_b * rim;
+        let alpha_f = cov * (248.0 / 255.0);
+        if premultiplied {
+            out[off] = (r8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+            out[off + 1] = (g8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+            out[off + 2] = (b8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+        } else {
+            out[off] = (r8 + 0.5).clamp(0.0, 255.0) as u8;
+            out[off + 1] = (g8 + 0.5).clamp(0.0, 255.0) as u8;
+            out[off + 2] = (b8 + 0.5).clamp(0.0, 255.0) as u8;
+        }
         out[off + 3] = (cov * 248.0 + 0.5) as u8;
     }
 }
@@ -2378,11 +3004,13 @@ mod tests {
     #[test]
     fn tabs_toggles_and_footer_buttons_stay_within_bounds_and_render_cleanly() {
         let cfg = AppConfig::default().validated();
-        for btn in [TAB_PLACEMENT_BTN, TAB_APPEARANCE_BTN]
+        for btn in [TAB_PLACEMENT_BTN, TAB_APPEARANCE_BTN, TAB_ANIMATION_BTN]
             .into_iter()
             .chain(PLACEMENT_PRESETS)
             .chain(APPEARANCE_TOGGLES)
             .chain(BACKEND_BUTTONS)
+            .chain(ANIM_STYLE_BUTTONS)
+            .chain([ANIM_PREVIEW_BTN])
             .chain(FOOTER_BUTTONS)
         {
             assert!(btn.rect.x + btn.rect.w <= DASHBOARD_WIDTH - CARD_PAD);
@@ -2575,6 +3203,29 @@ mod tests {
         let _ = state.handle_event(DashboardEvent::PointerDown { x: tab_x, y: tab_y });
         assert_parity(&mut inc, &state, &active, &saved, res, "re-enter Appearance with updated status");
 
+        // Animation tab DamageRect partial-render parity (tab switch, 3 sliders, 6 style buttons, preview toggle).
+        let anim_x = TAB_ANIMATION_BTN.rect.x as f32 + 20.0;
+        let anim_y = TAB_ANIMATION_BTN.rect.y as f32 + 20.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: anim_x, y: anim_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "switch to Animation tab");
+        for slider in ANIMATION_SLIDERS {
+            let sx = slider.track_rect.x as f32 + slider.track_rect.w as f32 * 0.4;
+            let sy = slider.track_rect.y as f32 + 6.0;
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: sx, y: sy });
+            let _ = state.handle_event(DashboardEvent::PointerUp { x: sx, y: sy });
+            assert_parity(&mut inc, &state, &active, &saved, res, slider.label);
+        }
+        for btn in ANIM_STYLE_BUTTONS {
+            let bx = btn.rect.x as f32 + 20.0;
+            let by = btn.rect.y as f32 + 20.0;
+            let _ = state.handle_event(DashboardEvent::PointerDown { x: bx, y: by });
+            assert_parity(&mut inc, &state, &active, &saved, res, btn.label);
+        }
+        state.set_animation_preview_playing(true);
+        assert_parity(&mut inc, &state, &active, &saved, res, "Animation preview playing");
+        state.set_animation_preview_playing(false);
+        assert_parity(&mut inc, &state, &active, &saved, res, "Animation preview stopped");
+
         // Manual Yaw pointer drag disables face_viewer; Defaults restores both autostart & face_viewer.
         let mut s2 = DashboardState::new(&saved);
         s2.on_enter_tab();
@@ -2604,13 +3255,14 @@ mod tests {
             &words,
             &mut out,
             &[DamageRect::new(100, 100, 0, 10), DamageRect::new(100, 100, 10, 0)],
+            false,
         );
         assert!(out.iter().all(|&b| b == 0xAA));
 
         // Status badge & footer button padded rects stay on the partial interior fast path.
         let badge = padded_damage(STATUS_BADGE_RECT, 4);
         let footer = padded_damage(FOOTER_BUTTONS[3].rect, 4);
-        swizzle_dashboard_damage_rects(&words, &mut out, &[badge, footer]);
+        swizzle_dashboard_damage_rects(&words, &mut out, &[badge, footer], false);
         fn px_at(buf: &[u8], x: usize, y: usize) -> &[u8] {
             let off = (y * DASHBOARD_WIDTH as usize + x) * 4;
             &buf[off..off + 4]
@@ -2621,9 +3273,18 @@ mod tests {
         assert_eq!(px_at(&out, 0, 0), &[0xAA, 0xAA, 0xAA, 0xAA]);
         assert_eq!(px_at(&out, 500, 360), &[0xAA, 0xAA, 0xAA, 0xAA]);
 
+        // Premultiplied interior fast path scales RGB by 248/255 accurately.
+        out.fill(0xAA);
+        swizzle_dashboard_damage_rects(&words, &mut out, &[badge], true);
+        let exp_r = ((0x11u16 * 248 + 127) / 255) as u8;
+        let exp_g = ((0x22u16 * 248 + 127) / 255) as u8;
+        let exp_b = ((0x33u16 * 248 + 127) / 255) as u8;
+        assert_eq!(px_at(&out, 600, 40), &[exp_r, exp_g, exp_b, 248]);
+        assert_eq!(px_at(&out, 0, 0), &[0xAA, 0xAA, 0xAA, 0xAA]);
+
         // Corner-touching rect falls back cleanly to full rounded-card swizzle.
         out.fill(0xAA);
-        swizzle_dashboard_damage_rects(&words, &mut out, &[DamageRect::new(10, 10, 20, 20)]);
+        swizzle_dashboard_damage_rects(&words, &mut out, &[DamageRect::new(10, 10, 20, 20)], false);
         assert_eq!(px_at(&out, 0, 0), &[0, 0, 0, 0]);
         assert_eq!(px_at(&out, 500, 360), &[0x11, 0x22, 0x33, 248]);
 
@@ -2635,9 +3296,9 @@ mod tests {
             DamageRect::new(100, 100, 10, 0x8000_0000),
         ] {
             out.fill(0xAA);
-            swizzle_dashboard_damage_rects(&words, &mut out, &[bad]);
+            swizzle_dashboard_damage_rects(&words, &mut out, &[bad], true);
             assert_eq!(px_at(&out, 0, 0), &[0, 0, 0, 0]);
-            assert_eq!(px_at(&out, 500, 360), &[0x11, 0x22, 0x33, 248]);
+            assert_eq!(px_at(&out, 500, 360), &[exp_r, exp_g, exp_b, 248]);
         }
     }
 
@@ -2648,23 +3309,110 @@ mod tests {
         let card_l = CARD_PAD as usize;
         let card_t = CARD_PAD as usize;
         let card_r = w - CARD_PAD as usize;
+        let card_b = h - CARD_PAD as usize;
         let r_ceil = (CARD_CORNER_RADIUS.ceil() as usize + 2).min((h - CARD_PAD as usize * 2) / 2);
         let interior_top = card_t + r_ceil;
+        let mid_start = card_l + r_ceil;
+        let mid_end = card_r - r_ceil;
         let words = vec![0x0010_2030u32; w * h];
         let mut out = vec![0u8; w * h * 4];
-        swizzle_dashboard_rounded_rgba8(&words, &mut out);
-        for border_x in [card_l, card_r - 1] {
-            let sdf_off = ((interior_top - 1) * w + border_x) * 4;
-            let str_off = (interior_top * w + border_x) * 4;
-            for c in 0..4 {
-                let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
-                assert!(
-                    diff <= 1,
-                    "dashboard rim seam at x={border_x} ch={c}: sdf={} straight={}",
-                    out[sdf_off + c],
-                    out[str_off + c]
-                );
+        for premul in [false, true] {
+            swizzle_dashboard_rounded_rgba8(&words, &mut out, premul);
+            // Vertical outer & inner bevel seams.
+            for border_x in [card_l, card_l + 1, card_r - 2, card_r - 1] {
+                let sdf_off = ((interior_top - 1) * w + border_x) * 4;
+                let str_off = (interior_top * w + border_x) * 4;
+                for c in 0..4 {
+                    let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
+                    assert!(
+                        diff <= 1,
+                        "dashboard vertical rim seam (premul={premul}) at x={border_x} ch={c}: sdf={} straight={}",
+                        out[sdf_off + c],
+                        out[str_off + c]
+                    );
+                }
             }
+            // Horizontal outer & inner bevel seams.
+            for border_y in [card_t, card_t + 1, card_b - 2, card_b - 1] {
+                for (sdf_x, str_x) in [(mid_start - 1, mid_start), (mid_end, mid_end - 1)] {
+                    let sdf_off = (border_y * w + sdf_x) * 4;
+                    let str_off = (border_y * w + str_x) * 4;
+                    for c in 0..4 {
+                        let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
+                        assert!(
+                            diff <= 1,
+                            "dashboard horizontal rim seam (premul={premul}) at y={border_y} x={sdf_x}/{str_x} ch={c}: sdf={} straight={}",
+                            out[sdf_off + c],
+                            out[str_off + c]
+                        );
+                    }
+                }
+            }
+            // Straight alpha bleeds rim RGB outside perimeter; premultiplied keeps [0, 0, 0, 0]
+            // across all 4 exterior borders and satisfies R, G, B <= A for every pixel.
+            if premul {
+                for px in out.as_chunks::<4>().0 {
+                    assert!(
+                        px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                        "premultiplied dashboard channel exceeded alpha: {px:?}"
+                    );
+                }
+            }
+            for x in card_l..card_r {
+                if out[(card_t * w + x) * 4 + 3] > 0 {
+                    let off = ((card_t - 1) * w + x) * 4;
+                    assert_eq!(out[off + 3], 0);
+                    if premul {
+                        assert_eq!(&out[off..off + 4], &[0, 0, 0, 0]);
+                    } else {
+                        assert!(
+                            out[off] > 0 && out[off + 2] > 0,
+                            "missing top edge bleed at x={x}"
+                        );
+                    }
+                }
+                if premul {
+                    let bot_off = (card_b * w + x) * 4;
+                    assert_eq!(&out[bot_off..bot_off + 4], &[0, 0, 0, 0]);
+                }
+            }
+            if premul {
+                for y in card_t..card_b {
+                    let left_off = (y * w + (card_l - 1)) * 4;
+                    let right_off = (y * w + card_r) * 4;
+                    assert_eq!(&out[left_off..left_off + 4], &[0, 0, 0, 0]);
+                    assert_eq!(&out[right_off..right_off + 4], &[0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curvature_slider_requests_hmd_resize_only_when_auto_ppd_enabled() {
+        let track = APPEARANCE_SLIDERS[2].track_rect;
+        let y = track.y as f32 + track.h as f32 * 0.5;
+        let x_start = track.x as f32 + track.w as f32 * 0.50;
+        let x_end = track.x as f32 + track.w as f32 * 0.75;
+
+        for auto_ppd in [true, false] {
+            let mut cfg = AppConfig::default();
+            cfg.overlay.auto_match_hmd_ppd = auto_ppd;
+            let mut state = DashboardState::new(&cfg);
+            state.tab = DashboardTab::Appearance;
+
+            let down = state.handle_event(DashboardEvent::PointerDown { x: x_start, y });
+            assert!(down.preview_xform_changed);
+            assert!(!down.hmd_resize_pending, "resize defers until release");
+
+            let drag = state.handle_event(DashboardEvent::PointerMove { x: x_end, y });
+            assert!(drag.preview_xform_changed);
+            assert!(!drag.hmd_resize_pending);
+
+            let up = state.handle_event(DashboardEvent::PointerUp { x: x_end, y });
+            assert_eq!(
+                up.hmd_resize_pending, auto_ppd,
+                "expected hmd_resize_pending={auto_ppd} on curvature release"
+            );
         }
     }
 }

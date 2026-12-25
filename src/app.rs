@@ -17,10 +17,10 @@ use crate::ui::{
 };
 use crate::vr::{DashboardEvent, VrPresenter, VrRuntimeStatus};
 
-/// Cap continuous slider-drag `IVROverlay::SetOverlayRaw` uploads at 20 Hz so SteamVR's
-/// compositor IPC is not saturated (which causes visible redraw flicker on raw CPU overlays).
-/// Discrete actions (tab switch, click, `PointerUp`, Apply/Save/Revert) flush immediately.
-const MIN_DASHBOARD_RAW_SUBMIT_INTERVAL: Duration = Duration::from_millis(50);
+/// Cap continuous slider-drag `IVROverlay::SetOverlayRaw` uploads at ~30 Hz so drags stay
+/// responsive without over-driving SteamVR's compositor IPC. Discrete actions (tab switch,
+/// click, `PointerUp`, Apply/Save/Revert) flush immediately.
+const MIN_DASHBOARD_RAW_SUBMIT_INTERVAL: Duration = Duration::from_millis(33);
 
 /// End-to-end event-driven VR notification controller parameterized statically over `P: VrPresenter`.
 pub struct NotificationApp<P: VrPresenter> {
@@ -43,16 +43,25 @@ pub struct NotificationApp<P: VrPresenter> {
     dashboard_submit_pending: bool,
     /// Lazily cached preview notification & badge icon (reserved key, dropped on tab exit).
     preview_cache: Option<(Notification, AppIcon)>,
+    /// Temporary scheduler driving the Animation tab's full In -> Hold -> Out preview.
+    preview_anim: Option<(ReactiveScheduler, Instant)>,
     preview_card_visible: bool,
     preview_renderer_dirty: bool,
+    /// `true` when the next `present_active` call comes from queue promotion/replacement
+    /// (uses `queued_transition`, default `Fade`, instead of re-bouncing).
+    next_show_from_queue: bool,
     overlay_dirty: bool,
     overlay_visible: bool,
+    exit_requested: bool,
     reconnect_count: u64,
 }
 
 impl<P: VrPresenter> NotificationApp<P> {
     pub fn new(config: AppConfig, mut presenter: P, now: Instant) -> Self {
         let mut config = config.validated();
+        if presenter.prefers_premultiplied_overlay_alpha() {
+            config.overlay.premultiplied_alpha = true;
+        }
         let filter = NotificationFilter::new(config.filter.clone(), &config.behavior);
         let queue = NotificationQueue::new(&config.behavior);
         let icons = IconCache::new(config.behavior.max_cached_icons);
@@ -103,10 +112,13 @@ impl<P: VrPresenter> NotificationApp<P> {
             last_dashboard_submit: None,
             dashboard_submit_pending: false,
             preview_cache: None,
+            preview_anim: None,
             preview_card_visible: false,
             preview_renderer_dirty: false,
+            next_show_from_queue: false,
             overlay_dirty: false,
             overlay_visible: false,
+            exit_requested: false,
             reconnect_count: 0,
         }
     }
@@ -141,6 +153,10 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     pub fn dashboard_state(&self) -> &DashboardState {
         &self.dashboard_state
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
     }
 
     fn sync_renderer_to_hmd(&mut self) {
@@ -216,16 +232,8 @@ impl<P: VrPresenter> NotificationApp<P> {
             return true;
         }
         // Expire/promote any elapsed active notification first so strict FIFO ordering holds.
-        match self.queue.advance(now) {
-            QueueEvent::Unchanged => {}
-            QueueEvent::Activated(_) | QueueEvent::Replaced(_) => {
-                self.overlay_dirty = true;
-            }
-            QueueEvent::Dismissed => {
-                self.overlay_dirty = false;
-                self.hide_overlay();
-            }
-        }
+        let ev = self.queue.advance(now);
+        self.apply_queue_event_deferred(ev);
 
         match event {
             PlatformEvent::NotificationArrived { notification, icon } => {
@@ -288,7 +296,12 @@ impl<P: VrPresenter> NotificationApp<P> {
                             }
                         }
                         match self.queue.enqueue(clean, now) {
-                            EnqueueOutcome::Activated(_) | EnqueueOutcome::UpdatedActive(_) => {
+                            EnqueueOutcome::Activated(_) => {
+                                self.next_show_from_queue = false;
+                                self.overlay_dirty = true;
+                            }
+                            EnqueueOutcome::UpdatedActive(_) => {
+                                self.next_show_from_queue = true;
                                 self.overlay_dirty = true;
                             }
                             EnqueueOutcome::Queued(_) | EnqueueOutcome::Dropped(_) => {}
@@ -339,27 +352,109 @@ impl<P: VrPresenter> NotificationApp<P> {
         }
 
         // 1b. Adaptive SteamVR Dashboard settings tab lifecycle (0 B RAM when inactive).
+        let swap_due = self.presenter.is_connected()
+            && self.dashboard_state.active
+            && self
+                .presenter
+                .dashboard_swap_due_at()
+                .is_some_and(|at| now >= at);
         if self.presenter.is_connected()
             && (health_due
                 || self.scheduler.dashboard_poll_due(now)
-                || self.dashboard_submit_due(now))
+                || self.dashboard_submit_due(now)
+                || swap_due)
         {
             self.sync_dashboard(now, now_system);
+            if self.exit_requested {
+                return;
+            }
         }
 
-        // 2. Advance opacity fade (alpha-only, never re-renders pixels).
-        // Skip fade-out while displaying the static dashboard preview card.
-        if !self.preview_card_visible || self.queue.active().is_some() {
+        // 2. Advance opacity fade & pop-in/out scale (compositor floats only, never re-renders pixels).
+        if self.queue.active().is_some() {
+            if self.preview_anim.is_some() {
+                self.stop_animation_preview(false);
+            }
             let expires_at = self.queue.next_deadline();
             match self.scheduler.step_fade(now, expires_at) {
                 FadeAction::None => {}
-                FadeAction::SetAlpha(alpha) => {
-                    if self.presenter.is_connected() && self.presenter.set_alpha(alpha).is_err() {
-                        self.handle_presenter_disconnect(now);
+                FadeAction::Update { alpha, scale } => {
+                    if self.presenter.is_connected() {
+                        let alpha_ok = self.presenter.set_alpha(alpha).is_ok();
+                        let scale_ok = if alpha_ok {
+                            match scale {
+                                Some(s) => self.presenter.set_width_scale(s).is_ok(),
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if !alpha_ok || !scale_ok {
+                            self.handle_presenter_disconnect(now);
+                        }
                     }
                 }
                 FadeAction::HideComplete => {
                     self.hide_overlay();
+                }
+            }
+        } else if let Some((mut anim, expires_at)) = self.preview_anim.take() {
+            match anim.step_fade(now, Some(expires_at)) {
+                FadeAction::None => {
+                    self.preview_anim = Some((anim, expires_at));
+                }
+                FadeAction::Update { alpha, scale } => {
+                    if self.presenter.is_connected() {
+                        let alpha_ok = self.presenter.set_alpha(alpha).is_ok();
+                        let scale_ok = if alpha_ok {
+                            match scale {
+                                Some(s) => self.presenter.set_width_scale(s).is_ok(),
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if !alpha_ok || !scale_ok {
+                            self.dashboard_state.set_animation_preview_playing(false);
+                            self.handle_presenter_disconnect(now);
+                            return;
+                        }
+                    }
+                    self.preview_anim = Some((anim, expires_at));
+                }
+                FadeAction::HideComplete => {
+                    self.dashboard_state.set_animation_preview_playing(false);
+                    if self.presenter.is_connected() {
+                        let scale_ok = self.presenter.set_width_scale(1.0).is_ok();
+                        let vis_ok = if !scale_ok {
+                            false
+                        } else if self.dashboard_state.active && self.dashboard_state.preview_enabled {
+                            let ok = self
+                                .presenter
+                                .set_alpha(self.dashboard_state.staged.overlay.opacity)
+                                .is_ok()
+                                && self.presenter.show().is_ok();
+                            if ok {
+                                self.preview_card_visible = true;
+                                self.overlay_visible = true;
+                            }
+                            ok
+                        } else {
+                            let ok = self.presenter.hide().is_ok();
+                            if ok {
+                                self.preview_card_visible = false;
+                                self.overlay_visible = false;
+                            }
+                            ok
+                        };
+                        if !vis_ok {
+                            self.handle_presenter_disconnect(now);
+                            return;
+                        }
+                    }
+                    if self.dashboard_state.active {
+                        self.render_and_submit_dashboard(now);
+                    }
                 }
             }
         }
@@ -375,14 +470,25 @@ impl<P: VrPresenter> NotificationApp<P> {
     /// Exact timeout to pass into `mpsc::Receiver::recv_timeout`.
     pub fn next_wait_duration(&self, now: Instant) -> Duration {
         let mut deadline = self.scheduler.next_deadline(self.queue.next_deadline());
-        if self.presenter.is_connected()
-            && self.dashboard_state.active
-            && self.dashboard_submit_pending
-            && let Some(last) = self.last_dashboard_submit
-        {
-            let flush_at = last + MIN_DASHBOARD_RAW_SUBMIT_INTERVAL;
-            if flush_at < deadline {
-                deadline = flush_at;
+        if let Some((ref anim, expires_at)) = self.preview_anim {
+            let anim_dl = anim.next_deadline(Some(expires_at));
+            if anim_dl < deadline {
+                deadline = anim_dl;
+            }
+        }
+        if self.presenter.is_connected() && self.dashboard_state.active {
+            if self.dashboard_submit_pending
+                && let Some(last) = self.last_dashboard_submit
+            {
+                let flush_at = last + MIN_DASHBOARD_RAW_SUBMIT_INTERVAL;
+                if flush_at < deadline {
+                    deadline = flush_at;
+                }
+            }
+            if let Some(swap_due_at) = self.presenter.dashboard_swap_due_at()
+                && swap_due_at < deadline
+            {
+                deadline = swap_due_at;
             }
         }
         deadline.saturating_duration_since(now)
@@ -403,7 +509,7 @@ impl<P: VrPresenter> NotificationApp<P> {
         event_rx: &mpsc::Receiver<PlatformEvent>,
         stop: &Arc<AtomicBool>,
     ) {
-        while !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) && !self.exit_requested {
             let now = Instant::now();
             let wait = self.next_wait_duration(now);
             match event_rx.recv_timeout(wait) {
@@ -439,10 +545,13 @@ impl<P: VrPresenter> NotificationApp<P> {
         self.last_dashboard_submit = None;
         self.dashboard_submit_pending = false;
         self.preview_cache = None;
+        self.preview_anim = None;
         self.renderer.evict_icon("nexavr.notifications.preview");
+        self.dashboard_state.set_animation_preview_playing(false);
         self.dashboard_state.on_leave_tab();
         self.preview_card_visible = false;
         self.preview_renderer_dirty = false;
+        self.next_show_from_queue = false;
         self.overlay_dirty = false;
         self.overlay_visible = false;
         self.scheduler.force_hidden();
@@ -456,9 +565,11 @@ impl<P: VrPresenter> NotificationApp<P> {
         match ev {
             QueueEvent::Unchanged => {}
             QueueEvent::Activated(_) | QueueEvent::Replaced(_) => {
+                self.next_show_from_queue = true;
                 self.overlay_dirty = true;
             }
             QueueEvent::Dismissed => {
+                self.next_show_from_queue = false;
                 self.overlay_dirty = false;
                 self.hide_overlay();
             }
@@ -475,6 +586,7 @@ impl<P: VrPresenter> NotificationApp<P> {
         self.scheduler.force_hidden();
         if self.overlay_visible && self.presenter.is_connected() {
             let _ = self.presenter.hide();
+            let _ = self.presenter.set_width_scale(1.0);
         }
         self.overlay_visible = false;
     }
@@ -521,9 +633,17 @@ impl<P: VrPresenter> NotificationApp<P> {
             return;
         }
 
+        if self.preview_anim.is_some() {
+            self.stop_animation_preview(false);
+        }
         self.preview_card_visible = false;
-        let initial_alpha = self.scheduler.begin_show(now);
-        if self.presenter.set_alpha(initial_alpha).is_err() || self.presenter.show().is_err() {
+        let from_queue = std::mem::replace(&mut self.next_show_from_queue, false);
+        let (initial_alpha, initial_scale) = self.scheduler.begin_show(now, from_queue);
+        let scale_ok = match initial_scale {
+            Some(s) => self.presenter.set_width_scale(s).is_ok(),
+            None => self.presenter.set_width_scale(1.0).is_ok(),
+        };
+        if !scale_ok || self.presenter.set_alpha(initial_alpha).is_err() || self.presenter.show().is_err() {
             self.handle_presenter_disconnect(now);
             self.overlay_dirty = true;
             return;
@@ -533,6 +653,10 @@ impl<P: VrPresenter> NotificationApp<P> {
     }
 
     fn sync_dashboard(&mut self, now: Instant, now_system: SystemTime) {
+        if self.presenter.take_close_requested() {
+            self.exit_requested = true;
+            return;
+        }
         let dash_visible = self.presenter.is_dashboard_visible();
         let tab_active = dash_visible && self.presenter.is_dashboard_tab_active();
 
@@ -542,12 +666,20 @@ impl<P: VrPresenter> NotificationApp<P> {
             } else {
                 self.drain_and_apply_dashboard_events(now, now_system);
             }
+            if self.presenter.take_close_requested() {
+                self.exit_requested = true;
+                return;
+            }
             if self.dashboard_state.active {
                 self.scheduler.set_dashboard_mode(DashboardMode::TabActive, now);
             }
         } else {
             if self.dashboard_state.active {
                 self.leave_dashboard_mode(now, now_system);
+                if self.presenter.take_close_requested() {
+                    self.exit_requested = true;
+                    return;
+                }
             }
             let next_mode = if dash_visible {
                 DashboardMode::OpenInactive
@@ -563,6 +695,10 @@ impl<P: VrPresenter> NotificationApp<P> {
         self.presenter
             .poll_dashboard_events(&mut self.dashboard_events);
         self.dashboard_events.clear();
+        if self.presenter.take_close_requested() {
+            self.exit_requested = true;
+            return;
+        }
 
         self.dashboard_state.on_enter_tab();
         // Sync displayed autostart state from SteamVR if the user has no unapplied autostart edit.
@@ -580,7 +716,9 @@ impl<P: VrPresenter> NotificationApp<P> {
             self.config.behavior.autostart_with_steamvr = actual;
             self.dashboard_state.staged.behavior.autostart_with_steamvr = actual;
         }
-        self.dashboard_renderer = Some(DashboardRenderer::new());
+        self.dashboard_renderer = Some(DashboardRenderer::new_with_alpha(
+            self.presenter.dashboard_uses_premultiplied_alpha(),
+        ));
         let _ = self.presenter.set_visible_in_dashboard(true);
 
         // Only apply staged preview transform/renderer when no real notification is active
@@ -604,17 +742,20 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     fn leave_dashboard_mode(&mut self, _now: Instant, _now_system: SystemTime) {
         // Explicit Apply/Save design: ZERO disk writes when closing/switching away!
-        // Clear dashboard texture and drain any stale events left on the dashboard queue.
-        self.presenter.clear_dashboard_texture();
+        // Drain pending events BEFORE `clear_dashboard_texture()` so any queued
+        // `VREvent_OverlayClosed` on `front_handle` is observed instead of discarded.
         self.presenter
             .poll_dashboard_events(&mut self.dashboard_events);
         self.dashboard_events.clear();
+        self.presenter.clear_dashboard_texture();
 
         self.dashboard_state.on_leave_tab();
         self.dashboard_renderer = None;
         self.last_dashboard_submit = None;
         self.dashboard_submit_pending = false;
         self.preview_cache = None;
+        self.preview_anim = None;
+        self.dashboard_state.set_animation_preview_playing(false);
         self.renderer.evict_icon("nexavr.notifications.preview");
         let _ = self.presenter.set_visible_in_dashboard(false);
 
@@ -641,8 +782,11 @@ impl<P: VrPresenter> NotificationApp<P> {
     fn drain_and_apply_dashboard_events(&mut self, now: Instant, now_system: SystemTime) {
         self.presenter
             .poll_dashboard_events(&mut self.dashboard_events);
+        let repaint_needed = self.presenter.take_dashboard_repaint_needed();
         if self.dashboard_events.is_empty() {
-            if self.dashboard_submit_due(now) {
+            if repaint_needed {
+                self.resubmit_cached_dashboard_frame(now);
+            } else if self.dashboard_submit_due(now) {
                 self.render_and_submit_dashboard(now);
             }
             return;
@@ -651,6 +795,7 @@ impl<P: VrPresenter> NotificationApp<P> {
         let mut preview_xform_changed = false;
         let mut preview_visual_changed = false;
         let mut preview_toggled = false;
+        let mut animation_preview_toggled = false;
         let mut hmd_resize_pending = false;
         let mut should_render_dashboard = false;
         let mut hidden_seen = false;
@@ -668,6 +813,7 @@ impl<P: VrPresenter> NotificationApp<P> {
             preview_xform_changed |= act.preview_xform_changed;
             preview_visual_changed |= act.preview_visual_changed;
             preview_toggled |= act.preview_toggled;
+            animation_preview_toggled |= act.animation_preview_toggled;
             hmd_resize_pending |= act.hmd_resize_pending;
             should_render_dashboard |= act.should_render_dashboard;
 
@@ -710,6 +856,10 @@ impl<P: VrPresenter> NotificationApp<P> {
             return;
         }
 
+        if repaint_needed && !should_render_dashboard && !self.dashboard_submit_pending {
+            self.resubmit_cached_dashboard_frame(now);
+        }
+
         let real_active = self.queue.active().is_some();
         let mut preview_drawn = false;
         if preview_toggled {
@@ -727,9 +877,14 @@ impl<P: VrPresenter> NotificationApp<P> {
                     self.show_preview_card(now, now_system);
                     preview_drawn = true;
                 }
-            } else if self.preview_card_visible && !real_active {
-                self.preview_card_visible = false;
-                self.hide_overlay();
+            } else if !real_active {
+                if self.preview_anim.is_some() {
+                    self.stop_animation_preview(false);
+                    should_render_dashboard = true;
+                } else if self.preview_card_visible {
+                    self.preview_card_visible = false;
+                    self.hide_overlay();
+                }
             }
         }
 
@@ -754,16 +909,29 @@ impl<P: VrPresenter> NotificationApp<P> {
             }
         }
 
+        if animation_preview_toggled && !real_active {
+            if self.preview_anim.is_some() {
+                self.stop_animation_preview(self.dashboard_state.preview_enabled);
+            } else {
+                self.start_animation_preview(now, now_system);
+            }
+            should_render_dashboard = true;
+        }
+
         if should_render_dashboard || self.dashboard_submit_pending {
             let is_dragging = self.dashboard_state.dragging().is_some();
-            let throttled = is_dragging
+            let throttled = !repaint_needed
+                && is_dragging
                 && self.last_dashboard_submit.is_some_and(|last| {
                     now.duration_since(last) < MIN_DASHBOARD_RAW_SUBMIT_INTERVAL
                 });
             if throttled {
                 self.dashboard_submit_pending = true;
             } else {
-                self.render_and_submit_dashboard(now);
+                let submitted = self.render_and_submit_dashboard(now);
+                if repaint_needed && !submitted {
+                    self.resubmit_cached_dashboard_frame(now);
+                }
             }
         }
     }
@@ -810,10 +978,30 @@ impl<P: VrPresenter> NotificationApp<P> {
         autostart_ok
     }
 
-    fn render_and_submit_dashboard(&mut self, now: Instant) {
+    fn resubmit_cached_dashboard_frame(&mut self, now: Instant) {
+        let Some(ref dash) = self.dashboard_renderer else {
+            return;
+        };
+        let Some(rgba) = dash.cached_rgba() else {
+            self.dashboard_submit_pending = true;
+            return;
+        };
+        if self
+            .presenter
+            .submit_dashboard_rgba8(DASHBOARD_WIDTH, DASHBOARD_HEIGHT, rgba)
+            .is_err()
+        {
+            self.handle_presenter_disconnect(now);
+            return;
+        }
+        self.last_dashboard_submit = Some(now);
+        self.dashboard_submit_pending = false;
+    }
+
+    fn render_and_submit_dashboard(&mut self, now: Instant) -> bool {
         self.dashboard_submit_pending = false;
         let Some(ref mut dash) = self.dashboard_renderer else {
-            return;
+            return false;
         };
         let _ = self.dashboard_state.take_needs_render();
         let staged_ov = &self.dashboard_state.staged.overlay;
@@ -830,7 +1018,7 @@ impl<P: VrPresenter> NotificationApp<P> {
             &self.saved_config,
             target_res,
         ) else {
-            return;
+            return false;
         };
         if self
             .presenter
@@ -838,12 +1026,13 @@ impl<P: VrPresenter> NotificationApp<P> {
             .is_err()
         {
             self.handle_presenter_disconnect(now);
-            return;
+            return false;
         }
         self.last_dashboard_submit = Some(now);
+        true
     }
 
-    fn show_preview_card(&mut self, now: Instant, now_system: SystemTime) {
+    fn render_and_submit_preview_card(&mut self, now: Instant, now_system: SystemTime) -> bool {
         let (preview, icon) = self.preview_cache.get_or_insert_with(|| {
             (
                 Notification {
@@ -864,12 +1053,24 @@ impl<P: VrPresenter> NotificationApp<P> {
             .render_notification(preview, Some(icon), now_system);
         if self.presenter.submit_rgba8(w, h, rgba).is_err() {
             self.handle_presenter_disconnect(now);
+            return false;
+        }
+        true
+    }
+
+    fn show_preview_card(&mut self, now: Instant, now_system: SystemTime) {
+        if !self.render_and_submit_preview_card(now, now_system) {
             return;
         }
-        let _ = self
+        if self
             .presenter
-            .set_alpha(self.dashboard_state.staged.overlay.opacity);
-        let _ = self.presenter.show();
+            .set_alpha(self.dashboard_state.staged.overlay.opacity)
+            .is_err()
+            || self.presenter.show().is_err()
+        {
+            self.handle_presenter_disconnect(now);
+            return;
+        }
         self.preview_card_visible = true;
         self.overlay_visible = true;
     }
@@ -919,11 +1120,64 @@ impl<P: VrPresenter> NotificationApp<P> {
         }
     }
 
+    fn start_animation_preview(&mut self, now: Instant, now_system: SystemTime) {
+        let staged = self.dashboard_state.staged.clone().validated();
+        if self.presenter.configure_overlay(&staged.overlay).is_err() {
+            self.handle_presenter_disconnect(now);
+            return;
+        }
+        reconfigure_renderer_for_overlay(&mut self.renderer, &self.presenter, &staged.overlay);
+        self.preview_renderer_dirty = true;
+        if !self.render_and_submit_preview_card(now, now_system) {
+            return;
+        }
+
+        let mut anim = ReactiveScheduler::new(&staged.overlay, &staged.behavior, now);
+        let (alpha, scale) = anim.begin_show(now, false);
+        if self.presenter.set_width_scale(scale.unwrap_or(1.0)).is_err()
+            || self.presenter.set_alpha(alpha).is_err()
+            || self.presenter.show().is_err()
+        {
+            self.handle_presenter_disconnect(now);
+            return;
+        }
+        self.preview_card_visible = true;
+        self.overlay_visible = true;
+        let expires_at = now + Duration::from_millis(staged.behavior.display_duration_ms);
+        self.preview_anim = Some((anim, expires_at));
+        self.dashboard_state.set_animation_preview_playing(true);
+    }
+
+    fn stop_animation_preview(&mut self, restore_static_preview: bool) {
+        self.preview_anim = None;
+        self.dashboard_state.set_animation_preview_playing(false);
+        if self.dashboard_state.active && self.dashboard_state.tab == DashboardTab::Animation {
+            self.dashboard_submit_pending = true;
+        }
+        if self.presenter.is_connected() {
+            let _ = self.presenter.set_width_scale(1.0);
+            if restore_static_preview && self.dashboard_state.active {
+                let _ = self
+                    .presenter
+                    .set_alpha(self.dashboard_state.staged.overlay.opacity);
+                let _ = self.presenter.show();
+                self.preview_card_visible = true;
+                self.overlay_visible = true;
+            } else if self.queue.active().is_none() && self.preview_card_visible {
+                let _ = self.presenter.hide();
+                self.preview_card_visible = false;
+                self.overlay_visible = false;
+            }
+        }
+    }
+
     fn handle_presenter_disconnect(&mut self, now: Instant) {
         self.dashboard_renderer = None;
         self.last_dashboard_submit = None;
         self.dashboard_submit_pending = false;
         self.preview_cache = None;
+        self.preview_anim = None;
+        self.dashboard_state.set_animation_preview_playing(false);
         self.renderer.evict_icon("nexavr.notifications.preview");
         self.dashboard_state.on_leave_tab();
         self.preview_card_visible = false;
@@ -957,7 +1211,7 @@ fn reconfigure_renderer_for_overlay<P: VrPresenter>(
 }
 
 /// Synthesize a lightweight 128x128 preview badge once per dashboard session (`revision = 1`).
-fn build_preview_badge_icon() -> AppIcon {
+pub fn build_preview_badge_icon() -> AppIcon {
     const SIZE: u32 = 128;
     let center = (SIZE as f32) * 0.5 - 0.5;
     let radius = (SIZE as f32) * 0.46;

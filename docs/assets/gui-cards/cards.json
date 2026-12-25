@@ -1,0 +1,162 @@
+[
+  {
+    "file": "notification-discord.png",
+    "category": "notification",
+    "title": "Discord Notification",
+    "description": "Default 1024×320 accessible card with blurple accent, rounded badge icon, and CAS sharpening.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-discord-hmd-matched.png",
+    "category": "notification",
+    "title": "HMD-Matched PPD Card",
+    "description": "Scaled offscreen target matched to Pico Neo 3 Pro angular density (~1.20× PPD oversample).",
+    "width": 640,
+    "height": 200
+  },
+  {
+    "file": "notification-preview.png",
+    "category": "notification",
+    "title": "Dashboard Preview Card",
+    "description": "Exact live 3D preview card displayed when adjusting position and size inside SteamVR.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-fullbleed-icon.png",
+    "category": "notification",
+    "title": "Full-Bleed Rounded Icon",
+    "description": "Concentric rounded-rect alpha masking clips full-bleed square images cleanly inside the frame.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-circle-avatar.png",
+    "category": "notification",
+    "title": "Circular Avatar Crop",
+    "description": "Sender avatar processed through the real hint-crop=\"circle\" anti-aliased decoder path.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-steam.png",
+    "category": "notification",
+    "title": "Steam Invite Card",
+    "description": "Steam accent stripe and two-line wrapping with 3m ago relative timestamp.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-monogram-fallback.png",
+    "category": "notification",
+    "title": "Monogram Fallback",
+    "description": "Automatic crisp uppercase monogram glyph when no app logo or custom image is available.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-multilingual.png",
+    "category": "notification",
+    "title": "Multilingual CJK Text",
+    "description": "Embedded Noto Sans JP fallback font with East-Asian cell-width wrapping and ellipsis.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-privacy-body.png",
+    "category": "notification",
+    "title": "Privacy Mode: Hide Body",
+    "description": "Redacts message contents while keeping the app name and sender visible.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "notification-privacy-all.png",
+    "category": "notification",
+    "title": "Privacy Mode: Hide All",
+    "description": "Masks title, body, and custom avatar art to keep incoming alerts completely private.",
+    "width": 1024,
+    "height": 320
+  },
+  {
+    "file": "dashboard-placement-saved.png",
+    "category": "dashboard",
+    "title": "Dashboard — Placement (Saved)",
+    "description": "SteamVR Dashboard Placement & Size tab in clean Saved to disk state.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-placement-unapplied.png",
+    "category": "dashboard",
+    "title": "Dashboard — Placement (Unapplied)",
+    "description": "Live preview edits showing the amber Unapplied & unsaved badge with highlighted Apply and Save buttons.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-placement-applied-unsaved.png",
+    "category": "dashboard",
+    "title": "Dashboard — Placement (Applied)",
+    "description": "Applied in memory without disk churn — blue Applied — NOT saved to disk banner.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-appearance-winrt.png",
+    "category": "dashboard",
+    "title": "Dashboard — Appearance (WinRT Active)",
+    "description": "Appearance & Behavior tab with Developer Mode ON and all three Listener Backend modes selectable.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-appearance-wpndb-fallback.png",
+    "category": "dashboard",
+    "title": "Dashboard — Appearance (WpnDB Fallback)",
+    "description": "Zero-Developer-Mode live fallback: WinRT grayed out & non-selectable, amber Fallback: WpnDB label.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-appearance-toggles.png",
+    "category": "dashboard",
+    "title": "Dashboard — Appearance (Custom Toggles)",
+    "description": "Manual resolution, DND ON, Privacy Body, Face Eyes OFF, and explicit WpnDB mode.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-animation-default.png",
+    "category": "dashboard",
+    "title": "Dashboard — Animation (Default)",
+    "description": "Animation tab with default Fade entry, Pop exit, Fade queued transitions, and Display Duration.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-animation-preview-playing.png",
+    "category": "dashboard",
+    "title": "Dashboard — Animation (Playing Preview)",
+    "description": "Animation tab playing a full In -> Hold -> Out staged preview with Pop entry/exit timings.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-status-save-failed.png",
+    "category": "dashboard",
+    "title": "Dashboard — Save Error State",
+    "description": "Explicit Save failed — NOT saved to disk alert banner when config persistence fails.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "steamvr-taskbar-icon.png",
+    "category": "icon",
+    "title": "SteamVR Taskbar Icon",
+    "description": "128×128 rounded slate tile displayed on the SteamVR system dashboard taskbar.",
+    "width": 128,
+    "height": 128
+  }
+]

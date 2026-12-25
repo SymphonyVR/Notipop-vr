@@ -14,6 +14,16 @@ pub struct AppConfig {
     pub filter: FilterConfig,
 }
 
+/// Transition animation style for notification entry, exit, or queued promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TransitionStyle {
+    /// Pure opacity fade (zero width scaling).
+    #[default]
+    Fade,
+    /// Trailer-matched spring pop scale + opacity fade (`SetOverlayWidthInMeters` + `SetOverlayAlpha`).
+    Pop,
+}
+
 /// Visual, spatial, and fade settings for the VR overlay card.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,9 +59,15 @@ pub struct OverlayConfig {
     pub sharpen_strength: f32,
     /// Accessibility typography scale multiplier (`0.8..=1.5`, default `1.0`).
     pub text_scale: f32,
-    /// Fade-in duration in milliseconds (0 disables fade-in).
+    /// Entry animation when a fresh notification appears from idle (`Fade` or `Pop`).
+    pub entry_animation: TransitionStyle,
+    /// Exit animation when the last visible notification dismisses or expires (`Fade` or `Pop`).
+    pub exit_animation: TransitionStyle,
+    /// Transition style when cycling directly into the next queued notification (`Fade` or `Pop`).
+    pub queued_transition: TransitionStyle,
+    /// Fade/pop-in duration in milliseconds (0 disables entry animation).
     pub fade_in_ms: u32,
-    /// Fade-out duration in milliseconds (0 disables fade-out).
+    /// Fade/pop-out duration in milliseconds (0 disables exit animation).
     pub fade_out_ms: u32,
 }
 
@@ -68,11 +84,14 @@ impl Default for OverlayConfig {
             curvature: 0.15,
             opacity: 0.96,
             corner_radius_px: 26.0,
-            premultiplied_alpha: false,
+            premultiplied_alpha: true,
             auto_match_hmd_ppd: true,
             ppd_oversample: 1.20,
             sharpen_strength: 0.35,
             text_scale: 1.0,
+            entry_animation: TransitionStyle::Fade,
+            exit_animation: TransitionStyle::Pop,
+            queued_transition: TransitionStyle::Fade,
             fade_in_ms: 120,
             fade_out_ms: 240,
         }

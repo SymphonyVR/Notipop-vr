@@ -104,12 +104,19 @@ const ICON_BOX_BOTTOM_LINEAR: [f32; 4] = [0.014, 0.020, 0.036, 1.0];
 const ICON_BORDER_TOP: [f32; 4] = [0.16, 0.22, 0.34, 0.65];
 const ICON_BORDER_BOTTOM: [f32; 4] = [0.03, 0.04, 0.07, 0.85];
 
-// Subtle glass rim border color in sRGB bytes used on the outer 1.25px card contour.
+// Subtle glass rim border color in sRGB bytes used on the outer 2.1px smooth bevel contour.
 const CARD_BORDER_TOP_RGB: [u8; 3] = [116, 142, 184];
 const CARD_BORDER_BOTTOM_RGB: [u8; 3] = [48, 62, 86];
-/// Exact SDF rim blend weight at `outside = -0.5` (first interior pixel along straight edges),
-/// matching `swizzle_sdf_span` (`((-0.5 + 1.35) / 1.35) * 0.55`) with zero corner-to-edge seam.
-const STRAIGHT_RIM_WEIGHT: f32 = (0.85 / 1.35) * 0.55;
+/// Exact smoothstep rim blend weights matching `swizzle_sdf_span`'s 4x4 SSAA edge average
+/// along the 2.1 px smooth bevel on straight borders (`[-1.0, 0.0]` and `[-2.0, -1.0]`).
+const STRAIGHT_RIM_WEIGHT: f32 = 0.456_18;
+const STRAIGHT_RIM_INNER_WEIGHT: f32 = 0.121_55;
+
+#[inline(always)]
+fn sdf_rim_weight(outside: f32) -> f32 {
+    let t = ((outside + 2.1) / 2.1).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) * 0.55
+}
 
 impl EmbeddedNotificationRenderer {
     /// Initialize a standalone offscreen notification renderer for `config`.
@@ -649,6 +656,13 @@ impl EmbeddedNotificationRenderer {
         }
 
         // 6. Convert `0x00RRGGBB` CPU words to transparent rounded-card RGBA8 with zero halos.
+        // Premultiplied SteamVR overlays drive opacity strictly via `SetOverlayAlpha` on the
+        // compositor so opacity slider drags cost zero CPU re-renders and avoid opacity^2 dimming.
+        let swizzle_opacity = if self.premultiplied_alpha {
+            1.0
+        } else {
+            self.base_opacity
+        };
         swizzle_rounded_rgba8(
             &self.cpu_words,
             &mut self.rgba_out,
@@ -656,7 +670,7 @@ impl EmbeddedNotificationRenderer {
             self.layout.target_h,
             self.layout.card,
             self.layout.corner_radius,
-            self.base_opacity,
+            swizzle_opacity,
             self.premultiplied_alpha,
         );
 
@@ -1173,8 +1187,8 @@ fn swizzle_rounded_rgba8(
         let border_rgb = lerp_rgb(CARD_BORDER_TOP_RGB, CARD_BORDER_BOTTOM_RGB, v_t);
 
         let is_interior_row = y >= interior_top && y < interior_bottom;
-        if is_interior_row && card_r >= card_l + 4 {
-            // 1px crisp left border + 1px crisp right border, fast branchless interior span.
+        if is_interior_row && card_r >= card_l + 6 {
+            // 2px smooth left bevel + 2px smooth right bevel, fast branchless interior span.
             write_border_pixel(
                 words[row_word_off + card_l],
                 border_rgb,
@@ -1183,13 +1197,29 @@ fn swizzle_rounded_rgba8(
                 premultiplied,
                 &mut out[row_out_off + card_l * 4..row_out_off + (card_l + 1) * 4],
             );
+            write_border_pixel(
+                words[row_word_off + card_l + 1],
+                border_rgb,
+                STRAIGHT_RIM_INNER_WEIGHT,
+                base_alpha_u8,
+                premultiplied,
+                &mut out[row_out_off + (card_l + 1) * 4..row_out_off + (card_l + 2) * 4],
+            );
 
-            let inner_start = card_l + 1;
-            let inner_end = card_r - 1;
+            let inner_start = card_l + 2;
+            let inner_end = card_r - 2;
             let src_span = &words[row_word_off + inner_start..row_word_off + inner_end];
             let dst_span = &mut out[row_out_off + inner_start * 4..row_out_off + inner_end * 4];
             swizzle_interior_span(src_span, dst_span, base_alpha_u8, premultiplied);
 
+            write_border_pixel(
+                words[row_word_off + card_r - 2],
+                border_rgb,
+                STRAIGHT_RIM_INNER_WEIGHT,
+                base_alpha_u8,
+                premultiplied,
+                &mut out[row_out_off + (card_r - 2) * 4..row_out_off + (card_r - 1) * 4],
+            );
             write_border_pixel(
                 words[row_word_off + card_r - 1],
                 border_rgb,
@@ -1212,7 +1242,7 @@ fn swizzle_rounded_rgba8(
         let mid_end = card_r - corner_w;
         let in_vertical_border = y < card_t + 2 || y + 2 >= card_b;
 
-        if !in_vertical_border && mid_start < mid_end {
+        if mid_start < mid_end {
             // Left corner SDF
             swizzle_sdf_span(
                 &words[row_word_off..row_word_off + w],
@@ -1226,10 +1256,34 @@ fn swizzle_rounded_rgba8(
                 base_alpha_f,
                 premultiplied,
             );
-            // Middle flat interior span (zero SDF / zero hypot)
-            let src_span = &words[row_word_off + mid_start..row_word_off + mid_end];
-            let dst_span = &mut out[row_out_off + mid_start * 4..row_out_off + mid_end * 4];
-            swizzle_interior_span(src_span, dst_span, base_alpha_u8, premultiplied);
+            // Middle straight span (zero SDF / zero hypot): 2 px smooth bevel on top/bottom edges.
+            if in_vertical_border && (y == card_t || y + 1 == card_b) {
+                for x in mid_start..mid_end {
+                    write_border_pixel(
+                        words[row_word_off + x],
+                        border_rgb,
+                        STRAIGHT_RIM_WEIGHT,
+                        base_alpha_u8,
+                        premultiplied,
+                        &mut out[row_out_off + x * 4..row_out_off + (x + 1) * 4],
+                    );
+                }
+            } else if in_vertical_border && (y == card_t + 1 || y + 2 == card_b) {
+                for x in mid_start..mid_end {
+                    write_border_pixel(
+                        words[row_word_off + x],
+                        border_rgb,
+                        STRAIGHT_RIM_INNER_WEIGHT,
+                        base_alpha_u8,
+                        premultiplied,
+                        &mut out[row_out_off + x * 4..row_out_off + (x + 1) * 4],
+                    );
+                }
+            } else {
+                let src_span = &words[row_word_off + mid_start..row_word_off + mid_end];
+                let dst_span = &mut out[row_out_off + mid_start * 4..row_out_off + mid_end * 4];
+                swizzle_interior_span(src_span, dst_span, base_alpha_u8, premultiplied);
+            }
             // Right corner SDF
             swizzle_sdf_span(
                 &words[row_word_off..row_word_off + w],
@@ -1259,9 +1313,57 @@ fn swizzle_rounded_rgba8(
         }
     }
 
-    // Bottom transparent margin rows.
+    // Bottom transparent margin rows, plus 1 px edge-color bleed immediately outside the
+    // entire card perimeter (straight edges, all 8 rounded-corner tangent junctions, and r=0
+    // corners) wherever the adjacent card pixel has alpha > 0, eliminating black bilinear fringe.
     if card_b < h {
         out[card_b * w * 4..].fill(0);
+    }
+    if !premultiplied {
+        if card_t > 0 {
+            let dst_row = (card_t - 1) * w * 4;
+            let src_row = card_t * w * 4;
+            for x in card_l..card_r {
+                if out[src_row + x * 4 + 3] > 0 {
+                    let off = dst_row + x * 4;
+                    out[off..off + 4].copy_from_slice(&[
+                        CARD_BORDER_TOP_RGB[0],
+                        CARD_BORDER_TOP_RGB[1],
+                        CARD_BORDER_TOP_RGB[2],
+                        0,
+                    ]);
+                }
+            }
+        }
+        if card_b < h {
+            let dst_row = card_b * w * 4;
+            let src_row = (card_b - 1) * w * 4;
+            for x in card_l..card_r {
+                if out[src_row + x * 4 + 3] > 0 {
+                    let off = dst_row + x * 4;
+                    out[off..off + 4].copy_from_slice(&[
+                        CARD_BORDER_BOTTOM_RGB[0],
+                        CARD_BORDER_BOTTOM_RGB[1],
+                        CARD_BORDER_BOTTOM_RGB[2],
+                        0,
+                    ]);
+                }
+            }
+        }
+        let inv_h = 1.0 / (card.h.max(1) as f32);
+        for y in card_t..card_b {
+            let v_t = ((y - card_t) as f32 * inv_h).clamp(0.0, 1.0);
+            let rgb = lerp_rgb(CARD_BORDER_TOP_RGB, CARD_BORDER_BOTTOM_RGB, v_t);
+            let row_off = y * w * 4;
+            if card_l > 0 && out[row_off + card_l * 4 + 3] > 0 {
+                let off = row_off + (card_l - 1) * 4;
+                out[off..off + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0]);
+            }
+            if card_r < w && out[row_off + (card_r - 1) * 4 + 3] > 0 {
+                let off = row_off + card_r * 4;
+                out[off..off + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0]);
+            }
+        }
     }
 }
 
@@ -1307,42 +1409,102 @@ fn swizzle_sdf_span(
     cx: f32,
     half_w: f32,
     r: f32,
-    qy: f32,
+    qy_row_center: f32,
     border_rgb: [u8; 3],
     base_alpha_f: f32,
     premultiplied: bool,
 ) {
+    const SUB: [f32; 4] = [-0.375, -0.125, 0.125, 0.375];
+    let hw_r = half_w - r;
+    let br = f32::from(border_rgb[0]);
+    let bg = f32::from(border_rgb[1]);
+    let bb = f32::from(border_rgb[2]);
+    let cy_offset_hint = qy_row_center;
+
     for x in xs {
         let px = x as f32 + 0.5;
-        let qx = (px - cx).abs() - (half_w - r);
-        let outside = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+        let qx = (px - cx).abs() - hw_r;
+        let qx_p = qx.max(0.0);
+        let qy_p = cy_offset_hint.max(0.0);
+        let outside_c = (qx_p * qx_p + qy_p * qy_p).sqrt() + qx.max(cy_offset_hint).min(0.0) - r;
 
         let dst = &mut row_out[x * 4..(x + 1) * 4];
-        if outside >= 0.5 {
-            dst.fill(0);
+        if outside_c >= 0.85 {
+            if !premultiplied && outside_c < 2.35 {
+                // Bleed nearest border RGB with alpha=0 so SteamVR bilinear sampling never pulls
+                // black [0,0,0] fringes into straight-alpha rounded corners.
+                dst[0] = border_rgb[0];
+                dst[1] = border_rgb[1];
+                dst[2] = border_rgb[2];
+                dst[3] = 0;
+            } else {
+                dst.fill(0);
+            }
             continue;
         }
 
-        let cov = (0.5 - outside).clamp(0.0, 1.0);
         let word = row_words[x];
-        let mut r8 = ((word >> 16) & 0xFF) as f32;
-        let mut g8 = ((word >> 8) & 0xFF) as f32;
-        let mut b8 = (word & 0xFF) as f32;
+        let src_r = ((word >> 16) & 0xFF) as f32;
+        let src_g = ((word >> 8) & 0xFF) as f32;
+        let src_b = (word & 0xFF) as f32;
 
-        // Subtle 1.25px inner rim highlight along the rounded contour.
-        if outside > -1.35 {
-            let rim = ((outside + 1.35) / 1.35).clamp(0.0, 1.0) * 0.55;
-            r8 = r8 * (1.0 - rim) + f32::from(border_rgb[0]) * rim;
-            g8 = g8 * (1.0 - rim) + f32::from(border_rgb[1]) * rim;
-            b8 = b8 * (1.0 - rim) + f32::from(border_rgb[2]) * rim;
+        // Fast path for fully interior pixels well away from the 2.1 px rim & outer arc.
+        if outside_c <= -2.65 {
+            let a8 = (base_alpha_f * 255.0 + 0.5) as u8;
+            if premultiplied {
+                dst[0] = (src_r * base_alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+                dst[1] = (src_g * base_alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+                dst[2] = (src_b * base_alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+            } else {
+                dst[0] = src_r as u8;
+                dst[1] = src_g as u8;
+                dst[2] = src_b as u8;
+            }
+            dst[3] = a8;
+            continue;
         }
+
+        // 4x4 stratified subpixel supersampling across the rounded-corner arc and glass rim
+        // eliminates single-sample stair-stepping on blue-tinted corners.
+        let mut cov_sum = 0.0_f32;
+        let mut rim_sum = 0.0_f32;
+        for &sy in &SUB {
+            let qy_s = cy_offset_hint + sy;
+            let qy_sp = qy_s.max(0.0);
+            let qy_sp2 = qy_sp * qy_sp;
+            for &sx in &SUB {
+                let qx_s = (px + sx - cx).abs() - hw_r;
+                let qx_sp = qx_s.max(0.0);
+                let o = (qx_sp * qx_sp + qy_sp2).sqrt() + qx_s.max(qy_s).min(0.0) - r;
+                if o < 0.0 {
+                    cov_sum += 1.0;
+                    rim_sum += sdf_rim_weight(o);
+                }
+            }
+        }
+        if cov_sum == 0.0 {
+            if !premultiplied {
+                dst[0] = border_rgb[0];
+                dst[1] = border_rgb[1];
+                dst[2] = border_rgb[2];
+                dst[3] = 0;
+            } else {
+                dst.fill(0);
+            }
+            continue;
+        }
+        let cov = cov_sum * (1.0 / 16.0);
+        let rim = (rim_sum / cov_sum).clamp(0.0, 1.0);
+        let r8 = src_r * (1.0 - rim) + br * rim;
+        let g8 = src_g * (1.0 - rim) + bg * rim;
+        let b8 = src_b * (1.0 - rim) + bb * rim;
 
         let alpha_f = cov * base_alpha_f;
         let a8 = (alpha_f * 255.0 + 0.5) as u8;
         if premultiplied {
-            dst[0] = (r8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
-            dst[1] = (g8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
-            dst[2] = (b8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8;
+            dst[0] = ((r8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8).min(a8);
+            dst[1] = ((g8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8).min(a8);
+            dst[2] = ((b8 * alpha_f + 0.5).clamp(0.0, 255.0) as u8).min(a8);
         } else {
             dst[0] = (r8 + 0.5).clamp(0.0, 255.0) as u8;
             dst[1] = (g8 + 0.5).clamp(0.0, 255.0) as u8;
@@ -1677,17 +1839,46 @@ mod tests {
 
         for premul in [false, true] {
             swizzle_rounded_rgba8(&words, &mut out, w, h, card, radius, 0.96, premul);
-            for border_x in [card.x as usize, (card.x + card.w - 1) as usize] {
+            // Vertical corner-to-straight seams (both outer & inner bevel columns).
+            for border_x in [
+                card.x as usize,
+                card.x as usize + 1,
+                (card.x + card.w - 2) as usize,
+                (card.x + card.w - 1) as usize,
+            ] {
                 let sdf_off = ((interior_top - 1) * w as usize + border_x) * 4;
                 let str_off = (interior_top * w as usize + border_x) * 4;
                 for c in 0..4 {
                     let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
                     assert!(
                         diff <= 1,
-                        "rim seam at x={border_x} ch={c} (premul={premul}): sdf={} straight={}",
+                        "vertical rim seam at x={border_x} ch={c} (premul={premul}): sdf={} straight={}",
                         out[sdf_off + c],
                         out[str_off + c]
                     );
+                }
+            }
+            // Horizontal corner-to-straight seams (both outer & inner bevel rows).
+            let mid_start = card.x as usize + r_ceil;
+            let mid_end = (card.x + card.w) as usize - r_ceil;
+            for border_y in [
+                card.y as usize,
+                card.y as usize + 1,
+                (card.y + card.h - 2) as usize,
+                (card.y + card.h - 1) as usize,
+            ] {
+                for (sdf_x, str_x) in [(mid_start - 1, mid_start), (mid_end, mid_end - 1)] {
+                    let sdf_off = (border_y * w as usize + sdf_x) * 4;
+                    let str_off = (border_y * w as usize + str_x) * 4;
+                    for c in 0..4 {
+                        let diff = out[sdf_off + c].abs_diff(out[str_off + c]);
+                        assert!(
+                            diff <= 1,
+                            "horizontal rim seam at y={border_y} x={sdf_x}/{str_x} ch={c} (premul={premul}): sdf={} straight={}",
+                            out[sdf_off + c],
+                            out[str_off + c]
+                        );
+                    }
                 }
             }
         }

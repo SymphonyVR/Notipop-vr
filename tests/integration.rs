@@ -39,6 +39,9 @@ fn idle_and_static_display_perform_zero_extra_renders_and_uploads() {
     let mut cfg = AppConfig::default();
     cfg.overlay.fade_in_ms = 100;
     cfg.overlay.fade_out_ms = 100;
+    cfg.overlay.entry_animation = vr_notifications::config::TransitionStyle::Pop;
+    cfg.overlay.exit_animation = vr_notifications::config::TransitionStyle::Pop;
+    cfg.overlay.queued_transition = vr_notifications::config::TransitionStyle::Fade;
     cfg.behavior.display_duration_ms = 5_000;
 
     let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), now);
@@ -68,26 +71,181 @@ fn idle_and_static_display_perform_zero_extra_renders_and_uploads() {
     assert_eq!(app.presenter().last_payload_bytes, expected_bytes);
     assert!(app.presenter().visible);
 
-    // 3. Fade-in + static visible + fade-out -> alpha updates ONLY, ZERO additional renders/uploads!
+    // 3. Pop-in + static visible + pop-out -> alpha + overlay width updates ONLY,
+    //    ZERO additional renders/uploads!
+    let mut saw_overshoot = false;
+    let mut saw_settled = false;
+    let mut saw_shrink = false;
     for step in 1..=250 {
         let t = t_arrive + Duration::from_millis(step * 20);
         app.tick(t, sys);
+        let s = app.presenter().current_width_scale;
+        if step <= 5 && s > 1.03 {
+            saw_overshoot = true;
+        }
+        if step == 50 && (s - 1.0).abs() < 0.001 {
+            saw_settled = true;
+        }
+        if (246..250).contains(&step) && s < 0.90 {
+            saw_shrink = true;
+        }
     }
     assert_eq!(
         app.render_stats().render_count,
         1,
-        "fades and static display must never re-render pixels"
+        "pop/fade animations and static display must never re-render pixels"
     );
     assert_eq!(
         app.presenter().submit_count,
         1,
-        "fades and static display must never re-upload textures"
+        "pop/fade animations and static display must never re-upload textures"
     );
     assert!(
         app.presenter().alpha_update_count >= 4,
         "opacity fade must drive SetOverlayAlpha"
     );
+    assert!(
+        app.presenter().scale_update_count >= 4,
+        "pop animation must drive SetOverlayWidthInMeters"
+    );
+    assert!(saw_overshoot, "expected ~1.05x pop-in overshoot");
+    assert!(saw_settled, "expected card to settle cleanly at 1.0x");
+    assert!(saw_shrink, "expected card to shrink during pop-out");
+    assert!(
+        (app.presenter().current_width_scale - 1.0).abs() < 0.001,
+        "overlay width scale must reset to 1.0x after hide"
+    );
     assert!(!app.presenter().visible, "overlay must hide after expiration");
+
+    // 4. Default config (Fade in, Pop out, Fade queued) performs Fade on entry and Pop on exit,
+    //    and queued promotion stays Fade (zero overshoot on the second queued notification).
+    let mut cfg_def = AppConfig::default();
+    cfg_def.overlay.fade_in_ms = 100;
+    cfg_def.overlay.fade_out_ms = 100;
+    cfg_def.behavior.display_duration_ms = 1_000;
+    let mut app_def = NotificationApp::new(cfg_def, HeadlessPresenter::new_connected(), now);
+    app_def.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(2, "com.discord", "Discord", "Alex", "First"),
+            icon: None,
+        },
+        now,
+        sys,
+    );
+    app_def.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(3, "com.discord", "Discord", "Alex", "Second queued"),
+            icon: None,
+        },
+        now + Duration::from_millis(10),
+        sys,
+    );
+    // Entry is Fade -> width scale stays 1.0 throughout entry.
+    for step in 1..=6 {
+        app_def.tick(now + Duration::from_millis(step * 20), sys);
+        assert!(
+            (app_def.presenter().current_width_scale - 1.0).abs() < 0.001,
+            "default entry should be Fade (scale 1.0)"
+        );
+    }
+    // Advance past first expiration to promote queued card and run its entry (also Fade: scale 1.0).
+    for step in 45..=58 {
+        app_def.tick(now + Duration::from_millis(step * 20), sys);
+        if step >= 51 {
+            assert!(
+                (app_def.presenter().current_width_scale - 1.0).abs() < 0.001,
+                "queued promotion should stay Fade (scale 1.0) at step {step}"
+            );
+        }
+    }
+    assert!(app_def.presenter().visible, "queued notification should be active");
+    assert_eq!(app_def.render_stats().render_count, 2);
+}
+
+#[test]
+fn animation_tab_preview_plays_full_cycle_and_restores_static_preview() {
+    let now = Instant::now();
+    let sys = SystemTime::now();
+    let mut cfg = AppConfig::default();
+    cfg.overlay.entry_animation = vr_notifications::config::TransitionStyle::Pop;
+    cfg.overlay.exit_animation = vr_notifications::config::TransitionStyle::Pop;
+    cfg.overlay.fade_in_ms = 100;
+    cfg.overlay.fade_out_ms = 100;
+    cfg.behavior.display_duration_ms = 1_000;
+
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), now);
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    app.tick(now + Duration::from_secs(3), sys);
+
+    // Switch to Animation tab (x=624..828, y=92..138) and click Play Full Preview (x=312..652, y=554..602).
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 700.0, y: 115.0 });
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 450.0, y: 575.0 });
+    let t0 = now + Duration::from_millis(3_050);
+    app.tick(t0, sys);
+    assert!(app.dashboard_state().animation_preview_playing);
+    let renders_before = app.render_stats().render_count;
+    let submits_before = app.presenter().submit_count;
+
+    // Drive full In -> Hold -> Out cycle: zero extra CPU renders / texture uploads.
+    let mut saw_pop = false;
+    for step in 1..=60 {
+        app.tick(t0 + Duration::from_millis(step * 20), sys);
+        if step <= 5 && app.presenter().current_width_scale > 1.02 {
+            saw_pop = true;
+        }
+    }
+    assert!(saw_pop, "Animation tab preview must run staged Pop entry");
+    assert_eq!(app.render_stats().render_count, renders_before);
+    assert_eq!(app.presenter().submit_count, submits_before);
+    assert!(
+        !app.dashboard_state().animation_preview_playing,
+        "preview must reset button state after full cycle completes"
+    );
+    assert!((app.presenter().current_width_scale - 1.0).abs() < 0.001);
+    assert!(app.presenter().visible, "static preview card should return");
+
+    // Toggling footer Preview: OFF while animation preview plays cancels preview & hides card.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 450.0, y: 575.0 });
+    let t1 = t0 + Duration::from_millis(1_300);
+    app.tick(t1, sys);
+    assert!(app.dashboard_state().animation_preview_playing);
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 100.0, y: 660.0 });
+    app.tick(t1 + Duration::from_millis(20), sys);
+    assert!(!app.dashboard_state().animation_preview_playing);
+    assert!(!app.presenter().visible);
+
+    // Real notification arriving mid-preview cancels preview cleanly and queues dashboard refresh.
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 450.0, y: 575.0 });
+    let t2 = t1 + Duration::from_millis(100);
+    app.tick(t2, sys);
+    assert!(app.dashboard_state().animation_preview_playing);
+    let dash_submits_before = app.presenter().dashboard_submit_count;
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(99, "com.discord", "Discord", "Alex", "Real alert"),
+            icon: None,
+        },
+        t2 + Duration::from_millis(20),
+        sys,
+    );
+    assert!(!app.dashboard_state().animation_preview_playing);
+    // Advance past MIN_DASHBOARD_RAW_SUBMIT_INTERVAL (33 ms) so the queued refresh flushes.
+    app.tick(t2 + Duration::from_millis(60), sys);
+    assert!(
+        app.presenter().dashboard_submit_count > dash_submits_before,
+        "Animation tab must refresh button label after real notification cancels preview"
+    );
 }
 
 #[test]
@@ -306,11 +464,29 @@ fn premultiplied_and_straight_alpha_corners_have_no_halos() {
     }
     assert!(aa_pixels > 0, "expected anti-aliased rounded-corner pixels");
 
-    // Transparent margin pixels in both modes must be exact [0, 0, 0, 0].
+    // Far transparent margin pixels (y = 0, card_t >= 2) in both modes must be exact [0, 0, 0, 0].
     for x in 0..1024 {
         let off = x * 4;
         assert_eq!(&s_bytes[off..off + 4], &[0, 0, 0, 0]);
         assert_eq!(&p_bytes[off..off + 4], &[0, 0, 0, 0]);
+    }
+    // Straight-alpha 1 px halo immediately outside every alpha > 0 card pixel (including
+    // rounded-corner tangent junctions) must carry non-black border RGB with alpha == 0.
+    let card_t = 4usize;
+    let card_l = 4usize;
+    let card_r = 1020usize;
+    for x in card_l..card_r {
+        if s_bytes[(card_t * 1024 + x) * 4 + 3] > 0 {
+            let h_off = ((card_t - 1) * 1024 + x) * 4;
+            assert_eq!(s_bytes[h_off + 3], 0);
+            assert!(
+                s_bytes[h_off] > 0 && s_bytes[h_off + 2] > 0,
+                "straight-alpha top bleed missing at tangent/edge x={x}: {:?}",
+                &s_bytes[h_off..h_off + 4]
+            );
+            let p_off = h_off;
+            assert_eq!(&p_bytes[p_off..p_off + 4], &[0, 0, 0, 0]);
+        }
     }
 }
 
@@ -787,11 +963,11 @@ fn autostart_defaults_on_respects_steamvr_and_drag_submit_throttles() {
     let t_open = now + Duration::from_secs(8);
     app.tick(t_open, sys);
     assert_eq!(app.presenter().dashboard_submit_count, 1);
-    app.tick(t_open + Duration::from_millis(20), sys);
+    app.tick(t_open + Duration::from_millis(10), sys);
     assert_eq!(app.presenter().dashboard_submit_count, 1);
 
-    // Rapid slider drag inside <50 ms window (t_open+16, t_open+32) coalesces SetOverlayRaw uploads
-    // and flushes on the 50 ms timer deadline even while still held, then again immediately on release.
+    // Rapid slider drag inside <33 ms window (t_open+16, t_open+32) coalesces SetOverlayRaw uploads
+    // and flushes on the 33 ms (~30 Hz) timer deadline even while still held, then again on release.
     let dist_y = 164.0 + 2.0 * 64.0 + 24.0;
     app.presenter_mut()
         .dashboard_events
@@ -799,28 +975,28 @@ fn autostart_defaults_on_respects_steamvr_and_drag_submit_throttles() {
     let t_d0 = t_open + Duration::from_millis(16);
     app.tick(t_d0, sys);
     assert_eq!(app.presenter().dashboard_submit_count, 1, "drag immediately after open is throttled");
-    assert!(app.next_wait_duration(t_d0) <= Duration::from_millis(50));
+    assert!(app.next_wait_duration(t_d0) <= Duration::from_millis(17));
 
     app.presenter_mut()
         .dashboard_events
         .push(DashboardEvent::PointerMove { x: 700.0, y: dist_y });
     app.tick(t_d0 + Duration::from_millis(16), sys);
-    assert_eq!(app.presenter().dashboard_submit_count, 1, "continuous drag must stay throttled at 20 Hz");
+    assert_eq!(app.presenter().dashboard_submit_count, 1, "continuous drag must stay throttled at ~30 Hz");
 
-    // Held drag flushes automatically once the 50 ms deadline arrives (no PointerUp yet).
-    app.tick(t_open + Duration::from_millis(52), sys);
-    assert_eq!(app.presenter().dashboard_submit_count, 2, "50 ms deadline must flush still-held drag");
+    // Held drag flushes automatically once the 33 ms deadline arrives (no PointerUp yet).
+    app.tick(t_open + Duration::from_millis(34), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 2, "33 ms deadline must flush still-held drag");
 
-    // Another drag inside the next 50 ms window flushes immediately on PointerUp.
+    // Another drag inside the next 33 ms window flushes immediately on PointerUp.
     app.presenter_mut()
         .dashboard_events
         .push(DashboardEvent::PointerMove { x: 640.0, y: dist_y });
-    app.tick(t_open + Duration::from_millis(68), sys);
+    app.tick(t_open + Duration::from_millis(50), sys);
     assert_eq!(app.presenter().dashboard_submit_count, 2);
     app.presenter_mut()
         .dashboard_events
         .push(DashboardEvent::PointerUp { x: 640.0, y: dist_y });
-    app.tick(t_open + Duration::from_millis(84), sys);
+    app.tick(t_open + Duration::from_millis(66), sys);
     assert_eq!(app.presenter().dashboard_submit_count, 3, "PointerUp must flush immediately");
 
     // Toggle Autostart in Appearance tab (4th column: x=608..788, y=500..552).
@@ -1156,4 +1332,150 @@ fn dashboard_backend_selector_syncs_live_with_fallback_and_blocks_unavailable() 
     );
     app.tick(t13, sys);
     assert_eq!(app.presenter().dashboard_submit_count, submits_when_closed);
+}
+
+#[test]
+fn dashboard_fallback_repaint_resubmits_cached_frame_without_throttle() {
+    let mut cfg = AppConfig::default();
+    cfg.behavior.steamvr_health_check_ms = 2_000;
+    let presenter = HeadlessPresenter::new_connected();
+    let t0 = Instant::now();
+    let sys = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut app = NotificationApp::new(cfg, presenter, t0);
+
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_open = t0 + Duration::from_secs(3);
+    app.tick(t_open, sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+
+    app.presenter_mut().simulate_dashboard_repaint_needed = true;
+    let t_fb = t_open + Duration::from_millis(16);
+    app.tick(t_fb, sys);
+    assert_eq!(
+        app.presenter().dashboard_submit_count,
+        2,
+        "fallback repaint must bypass dirty check and 33 ms throttle"
+    );
+    assert!(!app.presenter().simulate_dashboard_repaint_needed);
+
+    app.tick(t_fb + Duration::from_millis(16), sys);
+    assert_eq!(app.presenter().dashboard_submit_count, 2);
+
+    app.presenter_mut().simulate_dashboard_repaint_needed = true;
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::Hidden);
+    app.tick(t_fb + Duration::from_millis(32), sys);
+    assert_eq!(
+        app.presenter().dashboard_submit_count,
+        2,
+        "Hidden must skip fallback resubmit"
+    );
+    assert!(!app.dashboard_renderer_allocated());
+}
+
+#[test]
+fn legacy_premultiplied_alpha_normalizes_for_steamvr_without_dirtying_saved_status() {
+    let t0 = Instant::now();
+
+    // Legacy RON config with `premultiplied_alpha: false` + SteamVR-style presenter:
+    // must normalize to `true` before `saved_config` capture so status stays `Saved`.
+    let mut legacy_cfg = AppConfig::default();
+    legacy_cfg.overlay.premultiplied_alpha = false;
+    let mut steamvr_like = HeadlessPresenter::new_connected();
+    steamvr_like.simulate_prefers_premultiplied_overlay_alpha = true;
+    let app_premul = NotificationApp::new(legacy_cfg.clone(), steamvr_like, t0);
+    assert!(app_premul.config().overlay.premultiplied_alpha);
+    assert!(app_premul.saved_config().overlay.premultiplied_alpha);
+    assert!(app_premul.dashboard_state().staged.overlay.premultiplied_alpha);
+    assert_eq!(app_premul.dashboard_status(), PersistenceStatus::Saved);
+
+    // Headless presenter (`prefers_premultiplied_overlay_alpha() == false`) preserves `false`.
+    let headless = HeadlessPresenter::new_connected();
+    let app_straight = NotificationApp::new(legacy_cfg, headless, t0);
+    assert!(!app_straight.config().overlay.premultiplied_alpha);
+    assert_eq!(app_straight.dashboard_status(), PersistenceStatus::Saved);
+}
+
+#[test]
+fn dashboard_swap_due_at_wakes_tick_before_poll_interval() {
+    let t0 = Instant::now();
+    let sys = SystemTime::now();
+    let mut app = NotificationApp::new(AppConfig::default(), HeadlessPresenter::new_connected(), t0);
+
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_open = t0 + Duration::from_secs(2);
+    app.tick(t_open, sys);
+    let polls_after_open = app.presenter().dashboard_poll_count;
+    assert_eq!(app.presenter().dashboard_submit_count, 1);
+
+    // Schedule an early post-vsync swap deadline 4 ms after `t_open` (well before 16 ms poll).
+    let swap_at = t_open + Duration::from_millis(4);
+    app.presenter_mut().simulated_dashboard_swap_due_at = Some(swap_at);
+    assert_eq!(app.next_wait_duration(t_open), Duration::from_millis(4));
+
+    // Before the deadline: tick does NOT poll early.
+    app.tick(t_open + Duration::from_millis(3), sys);
+    assert_eq!(app.presenter().dashboard_poll_count, polls_after_open);
+
+    // At the deadline: tick MUST run sync_dashboard() -> poll_dashboard_events().
+    app.tick(swap_at, sys);
+    assert_eq!(app.presenter().dashboard_poll_count, polls_after_open + 1);
+    app.presenter_mut().simulated_dashboard_swap_due_at = None;
+
+    // Leaving dashboard ignores any stray swap deadline.
+    app.presenter_mut().simulated_dashboard_swap_due_at = Some(swap_at + Duration::from_millis(2));
+    app.presenter_mut().dashboard_tab_active = false;
+    app.tick(swap_at + Duration::from_millis(20), sys);
+    assert!(app.next_wait_duration(swap_at + Duration::from_millis(20)) > Duration::from_millis(50));
+}
+
+#[test]
+fn dashboard_close_button_requests_clean_exit_without_allocating_or_reconnecting() {
+    let t0 = Instant::now();
+    let sys = SystemTime::now();
+    let mut app = NotificationApp::new(AppConfig::default(), HeadlessPresenter::new_connected(), t0);
+
+    // If Close was already requested before entering our tab, exit immediately without allocating.
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    app.presenter_mut().simulate_close_requested = true;
+    app.tick(t0 + Duration::from_secs(2), sys);
+    assert!(app.exit_requested());
+    assert!(!app.dashboard_renderer_allocated());
+    assert!(app.presenter().connected);
+
+    // While tab is active, Close triggers exit on the very next poll (not waiting for health check).
+    let mut app2 = NotificationApp::new(AppConfig::default(), HeadlessPresenter::new_connected(), t0);
+    app2.presenter_mut().dashboard_visible = true;
+    app2.presenter_mut().dashboard_tab_active = true;
+    let t_open = t0 + Duration::from_secs(2);
+    app2.tick(t_open, sys);
+    assert!(app2.dashboard_renderer_allocated());
+    assert!(!app2.exit_requested());
+
+    app2.presenter_mut().simulate_close_requested = true;
+    app2.tick(t_open + Duration::from_millis(16), sys);
+    assert!(app2.exit_requested());
+    assert!(app2.presenter().connected);
+
+    // Leaving dashboard when SteamVR hides the tab before our poll also exits cleanly and
+    // causes `run_event_loop()` to break immediately and call `shutdown()`.
+    let mut app3 = NotificationApp::new(AppConfig::default(), HeadlessPresenter::new_connected(), t0);
+    app3.presenter_mut().dashboard_visible = true;
+    app3.presenter_mut().dashboard_tab_active = true;
+    let t_open3 = t0 + Duration::from_secs(2);
+    app3.tick(t_open3, sys);
+    assert!(app3.dashboard_renderer_allocated());
+    app3.presenter_mut().dashboard_visible = false;
+    app3.presenter_mut().simulate_close_requested = true;
+    app3.tick(t_open3 + Duration::from_millis(16), sys);
+    assert!(app3.exit_requested());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app3.run_event_loop(&rx, &stop);
+    assert!(!app3.presenter().connected);
+    assert!(!app3.dashboard_renderer_allocated());
 }
