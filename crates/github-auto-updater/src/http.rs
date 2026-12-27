@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn validates_https_and_host_allowlist() {
         let ok = HttpsUrl::parse_and_validate(
-            "https://api.github.com/repos/SymphonyVR/OVR-Notification-System/releases/latest",
+            "https://api.github.com/repos/SymphonyVR/Notipop-vr/releases/latest",
             DEFAULT_ALLOWED_HOSTS,
         )
         .unwrap();

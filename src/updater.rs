@@ -22,7 +22,7 @@ use crate::config::UpdateInstallTiming;
 use crate::platform::PlatformEvent;
 
 /// Canonical GitHub repository slug tracked by the updater.
-pub const GITHUB_REPO: &str = "SymphonyVR/OVR-Notification-System";
+pub const GITHUB_REPO: &str = "SymphonyVR/Notipop-vr";
 
 /// Pinned offline maintainer Ed25519 public key (32 bytes, raw RFC 8032).
 pub const PINNED_ED25519_PUBKEY: Option<[u8; 32]> = Some([

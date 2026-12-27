@@ -328,12 +328,12 @@ mod tests {
             "tag_name": "v0.3.1",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/SymphonyVR/OVR-Notification-System/releases/tag/v0.3.1",
+            "html_url": "https://github.com/SymphonyVR/Notipop-vr/releases/tag/v0.3.1",
             "body": "Fixes \u0026 improvements\n\uD83D\uDE80 Launch!",
             "assets": [
                 {
                     "name": "notipop-vr-v0.3.1-win64.zip",
-                    "browser_download_url": "https://github.com/SymphonyVR/OVR-Notification-System/releases/download/v0.3.1/notipop-vr-v0.3.1-win64.zip",
+                    "browser_download_url": "https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.3.1/notipop-vr-v0.3.1-win64.zip",
                     "size": 1234567,
                     "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 }

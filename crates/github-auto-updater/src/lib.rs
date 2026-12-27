@@ -584,7 +584,7 @@ mod tests {
 
     fn test_cfg() -> UpdaterConfig {
         UpdaterConfig {
-            repo: "SymphonyVR/OVR-Notification-System".to_owned(),
+            repo: "SymphonyVR/Notipop-vr".to_owned(),
             current_version: "0.3.0".to_owned(),
             asset_prefix: "notipop-vr-v".to_owned(),
             asset_suffix: "-win64.zip".to_owned(),
@@ -608,17 +608,17 @@ mod tests {
             "tag_name": "v0.3.1",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/SymphonyVR/OVR-Notification-System/releases/tag/v0.3.1",
+            "html_url": "https://github.com/SymphonyVR/Notipop-vr/releases/tag/v0.3.1",
             "assets": [
                 {
                     "name": "notipop-vr-v0.3.1-win64.zip",
-                    "browser_download_url": "https://github.com/SymphonyVR/OVR-Notification-System/releases/download/v0.3.1/notipop-vr-v0.3.1-win64.zip",
+                    "browser_download_url": "https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.3.1/notipop-vr-v0.3.1-win64.zip",
                     "size": 9000000,
                     "digest": "sha256:52010688bd9c0c76577dc513e11f6a5a41a526962d7b27e318731a290e294091"
                 },
                 {
                     "name": "SHA256SUMS.txt",
-                    "browser_download_url": "https://github.com/SymphonyVR/OVR-Notification-System/releases/download/v0.3.1/SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.3.1/SHA256SUMS.txt",
                     "size": 200
                 }
             ]

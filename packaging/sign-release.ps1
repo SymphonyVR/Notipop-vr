@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Sign `dist/SHA256SUMS.txt` offline with hybrid Ed25519 + FIPS 205 SLH-DSA-SHA2-128s keys.
 .DESCRIPTION
@@ -117,6 +117,16 @@ $resolvedSums = (Resolve-Path -LiteralPath $SumsPath).Path
 $edKey = Assert-KeyOutsideRepo "Ed25519" $Ed25519KeyPath
 $pqKey = Assert-KeyOutsideRepo "SLH-DSA-SHA2-128s" $SlhDsaKeyPath
 
+$defaultSignerPy = Join-Path $PSScriptRoot "offline-signer.py"
+if ([string]::IsNullOrWhiteSpace($Ed25519SignCmd) -and (Test-Path -LiteralPath $defaultSignerPy -PathType Leaf)) {
+    $resolvedSignerPy = (Resolve-Path -LiteralPath $defaultSignerPy).Path
+    $Ed25519SignCmd = "python `"$resolvedSignerPy`" sign-ed25519 --key {key} --in {in} --out {out} --repo-root `"$repoRootRaw`""
+}
+if ([string]::IsNullOrWhiteSpace($SlhDsaSignCmd) -and (Test-Path -LiteralPath $defaultSignerPy -PathType Leaf)) {
+    $resolvedSignerPy = (Resolve-Path -LiteralPath $defaultSignerPy).Path
+    $SlhDsaSignCmd = "python `"$resolvedSignerPy`" sign-slhdsa --key {key} --in {in} --out {out} --repo-root `"$repoRootRaw`""
+}
+
 if ([string]::IsNullOrWhiteSpace($Ed25519SignCmd) -or [string]::IsNullOrWhiteSpace($SlhDsaSignCmd)) {
     throw @"
 Offline signer commands are required:
@@ -162,7 +172,9 @@ function Invoke-SignerTemplate([string]$Label, [string]$Template, [string]$KeyFi
     }
 }
 
+Write-Host "[sign 1/2] Ed25519 — enter your passphrase below (typing is hidden, nothing will appear):"
 Invoke-SignerTemplate "Ed25519" $Ed25519SignCmd $edKey $resolvedSums $sigOut
+Write-Host "[sign 2/2] SLH-DSA-SHA2-128s — enter your passphrase again below (typing is hidden; signing takes ~10-15s):"
 Invoke-SignerTemplate "SLH-DSA-SHA2-128s" $SlhDsaSignCmd $pqKey $resolvedSums $pqOut
 
 $edBytes = [System.IO.File]::ReadAllBytes($sigOut)

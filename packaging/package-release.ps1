@@ -9,25 +9,38 @@
     `dist/notipop-vr-v<version>-win64.zip`, writes LF-delimited `SHA256SUMS.txt`, and verifies
     the archive passes Notipop-VR's zip_guard safety checks.
 
-    Pass `-Sign` to additionally generate `SHA256SUMS.txt.sig` and `SHA256SUMS.txt.slhdsa`
-    using offline keys stored strictly OUTSIDE this repository via `packaging/sign-release.ps1`.
+    Automatically signs `dist/SHA256SUMS.txt` using offline keys in
+    `%USERPROFILE%\.notipop-signing\` (or `-Ed25519KeyPath` / `-SlhDsaKeyPath`) and
+    `packaging/offline-signer.py` when `-Sign` is passed OR when both offline key files are
+    already present (pass `-Unsigned` to skip signing intentionally).
 #>
 param(
     [switch]$SkipTests,
     [switch]$Sign,
+    [switch]$Unsigned,
     [string]$Ed25519KeyPath,
     [string]$SlhDsaKeyPath
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not $Sign -and ($Ed25519KeyPath -or $SlhDsaKeyPath)) {
-    throw "Key path arguments (-Ed25519KeyPath / -SlhDsaKeyPath) require -Sign."
+if ($Sign -and $Unsigned) {
+    throw "Cannot combine -Sign and -Unsigned."
 }
+if ($Unsigned -and ($Ed25519KeyPath -or $SlhDsaKeyPath)) {
+    throw "Key path arguments (-Ed25519KeyPath / -SlhDsaKeyPath) cannot be used with -Unsigned."
+}
+
+$defaultEdKey = if ($env:NOTIPOP_ED25519_KEY_PATH) { $env:NOTIPOP_ED25519_KEY_PATH } else { Join-Path $env:USERPROFILE ".notipop-signing\ed25519.key" }
+$defaultPqKey = if ($env:NOTIPOP_SLHDSA_KEY_PATH)  { $env:NOTIPOP_SLHDSA_KEY_PATH }  else { Join-Path $env:USERPROFILE ".notipop-signing\slh-dsa-sha2-128s.key" }
+$effectiveEdKey = if ($Ed25519KeyPath) { $Ed25519KeyPath } else { $defaultEdKey }
+$effectivePqKey = if ($SlhDsaKeyPath)  { $SlhDsaKeyPath }  else { $defaultPqKey }
+$shouldSign = $Sign -or ((-not $Unsigned) -and (Test-Path -LiteralPath $effectiveEdKey -PathType Leaf) -and (Test-Path -LiteralPath $effectivePqKey -PathType Leaf))
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 try {
+    Write-Host "[1/6] Checking repository for leaked private keys..."
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot "check-no-secrets.ps1")
     if ($LASTEXITCODE -ne 0) { throw "Secret/private-key guard failed" }
@@ -40,16 +53,18 @@ try {
     Write-Host "Packaging Notipop-VR v$version (Windows x64)..."
 
     if (-not $SkipTests) {
-        Write-Host "Running scoped clippy and test suite..."
+        Write-Host "[2/6] Running scoped clippy and test suite..."
         cargo clippy -p vr-notifications -p github-auto-updater --no-deps --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
         cargo test -p github-auto-updater --lib --test fips205_kat
         if ($LASTEXITCODE -ne 0) { throw "github-auto-updater tests failed" }
         cargo test -p vr-notifications --lib --test integration
         if ($LASTEXITCODE -ne 0) { throw "vr-notifications tests failed" }
+    } else {
+        Write-Host "[2/6] Skipped clippy and tests (-SkipTests)."
     }
 
-    Write-Host "Building release binary..."
+    Write-Host "[3/6] Building release binary (notipop-vr.exe v$version)..."
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
@@ -82,6 +97,7 @@ try {
     & $exePath --write-default-config $exampleConfig
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate notipop-vr.ron.example" }
 
+    Write-Host "[4/6] Packing $bundleName.zip and writing SHA256SUMS.txt..."
     # Pack under a single root wrapper directory so `SHA256SUMS.txt` entry `<bundle>/notipop-vr.exe`
     # matches the extracted layout checked by `github_auto_updater`.
     Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
@@ -92,6 +108,7 @@ try {
     $sumsBody = "$zipHash  $bundleName.zip`n$exeHash  $bundleName/notipop-vr.exe`n"
     [System.IO.File]::WriteAllText($sumsPath, $sumsBody, [System.Text.UTF8Encoding]::new($false))
 
+    Write-Host "[5/6] Verifying archive layout with zip_guard..."
     # Sanity-check the archive entry layout matches `zip_guard` expectations.
     try {
         $env:NOTIPOP_VERIFY_ZIP_PATH = $zipPath
@@ -103,7 +120,8 @@ try {
     }
     if ($zipTestRc -ne 0) { throw "zip_guard validation FAILED on $zipPath" }
 
-    if ($Sign) {
+    if ($shouldSign) {
+        Write-Host "[6/6] Signing SHA256SUMS.txt (enter your passphrase when prompted; typing is hidden)..."
         $global:LASTEXITCODE = 0
         $signParams = @{ SumsPath = $sumsPath }
         if ($Ed25519KeyPath) { $signParams.Ed25519KeyPath = $Ed25519KeyPath }
@@ -111,13 +129,18 @@ try {
         & (Join-Path $PSScriptRoot "sign-release.ps1") @signParams
         if ($LASTEXITCODE -ne 0) { throw "sign-release.ps1 failed" }
     } else {
-        Write-Warning "Archive is UNSIGNED (no -Sign flag). Auto-updater will refuse unsigned releases."
+        Write-Host "[6/6] Skipping signing."
+        Write-Warning "Archive is UNSIGNED (no offline keys found or -Unsigned passed). Auto-updater will refuse unsigned releases."
     }
 
     Write-Host ""
-    Write-Host "Release archive created:"
-    Write-Host "  $zipPath"
-    Write-Host "  $sumsPath"
+    Write-Host "Release archive ready! Upload these files from dist\ to GitHub Release v$version :"
+    Write-Host "  - $zipPath"
+    Write-Host "  - $sumsPath"
+    if ($shouldSign) {
+        Write-Host "  - $sumsPath.sig"
+        Write-Host "  - $sumsPath.slhdsa"
+    }
     Get-Content $sumsPath | ForEach-Object { Write-Host "  $_" }
 }
 finally {
