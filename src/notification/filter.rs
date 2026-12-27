@@ -136,12 +136,12 @@ impl NotificationFilter {
             };
         }
 
-        if self.matches_list(&self.filter_cfg.blocklist, &notification) {
+        if self.matches_list(&self.filter_cfg.blocklist, &notification, true) {
             return FilterDecision::Drop(DropReason::BlockedApp);
         }
 
         if self.filter_cfg.mode == FilterMode::Allowlist
-            && !self.matches_list(&self.filter_cfg.allowlist, &notification)
+            && !self.matches_list(&self.filter_cfg.allowlist, &notification, false)
         {
             return FilterDecision::Drop(DropReason::NotAllowlisted);
         }
@@ -169,12 +169,17 @@ impl NotificationFilter {
         FilterDecision::Accept(notification)
     }
 
-    fn matches_list(&self, list: &[String], notification: &Notification) -> bool {
+    fn matches_list(
+        &self,
+        list: &[String],
+        notification: &Notification,
+        match_display_name: bool,
+    ) -> bool {
         list.iter().any(|entry| {
             let entry = entry.trim();
             !entry.is_empty()
                 && (entry.eq_ignore_ascii_case(&notification.app_id)
-                    || entry.eq_ignore_ascii_case(&notification.app_name))
+                    || (match_display_name && entry.eq_ignore_ascii_case(&notification.app_name)))
         })
     }
 }
@@ -214,14 +219,32 @@ mod tests {
             filter.evaluate(sample("com.squirrel.Discord", "Discord", "Alex", "Hi"), now),
             FilterDecision::Drop(DropReason::BlockedApp)
         );
+        // Zero-width space spoofing in app_name must still match blocklist after sanitization.
+        assert_eq!(
+            filter.evaluate(
+                sample("com.other.client", "Dis\u{200B}cord", "Alex", "Hi"),
+                now
+            ),
+            FilterDecision::Drop(DropReason::BlockedApp)
+        );
+        // BiDi / invisible formatting controls in title must be stripped cleanly.
+        assert_eq!(
+            crate::notification::sanitize_single_line("A\u{200E}\u{200B}\u{FEFF}B\u{202E}C", 32),
+            "ABC"
+        );
 
         filter.update_config(
             FilterConfig {
                 mode: FilterMode::Allowlist,
-                allowlist: vec!["Steam".into()],
+                allowlist: vec!["com.valve.steam".into()],
                 blocklist: vec![],
             },
             &behavior,
+        );
+        // Spoofed display name `"Steam"` must NOT bypass allowlist matching against `app_id`.
+        assert_eq!(
+            filter.evaluate(sample("com.evil.phish", "Steam", "Alex", "Hi"), now),
+            FilterDecision::Drop(DropReason::NotAllowlisted)
         );
         assert_eq!(
             filter.evaluate(sample("com.discord", "Discord", "Alex", "Hi"), now),

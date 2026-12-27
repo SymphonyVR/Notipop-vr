@@ -9,6 +9,13 @@ use std::time::SystemTime;
 pub use filter::{DropReason, FilterDecision, NotificationFilter, PermissionState};
 pub use queue::{ActiveNotification, EnqueueOutcome, NotificationQueue, QueueEvent, QueueStats};
 
+/// Maximum memory budget (bytes) allowed inside `image` decoding (32 MiB hard cap).
+pub const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum source image edge accepted before downscaling (prevents decompression bombs).
+pub const MAX_ICON_SOURCE_EDGE: u32 = 2048;
+
+/// Maximum total queued image payload bytes across the reactive event channel (32 MiB hard cap).
+pub const MAX_INFLIGHT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Platform-unique identifier for an OS notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NotificationId(pub u64);
@@ -119,8 +126,15 @@ impl AppIcon {
         revision: u64,
         apply_rounded_corners: bool,
     ) -> Option<Self> {
+        if width == 0
+            || height == 0
+            || width > MAX_DECODED_ICON_EDGE
+            || height > MAX_DECODED_ICON_EDGE
+        {
+            return None;
+        }
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-        if width == 0 || height == 0 || rgba.len() != expected {
+        if rgba.len() != expected {
             return None;
         }
         let mut bgra = Vec::with_capacity(expected);
@@ -160,8 +174,27 @@ impl AppIcon {
         circle_crop: bool,
         revision: u64,
     ) -> Option<Self> {
-        let img = image::load_from_memory(bytes).ok()?;
-        let max_edge = max_edge.max(16);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_ICON_SOURCE_EDGE);
+        limits.max_image_height = Some(MAX_ICON_SOURCE_EDGE);
+        limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC_BYTES);
+
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits.clone());
+        // Probe dimensions before full pixel allocation.
+        let (pw, ph) = reader.into_dimensions().ok()?;
+        if pw == 0 || ph == 0 || pw > MAX_ICON_SOURCE_EDGE || ph > MAX_ICON_SOURCE_EDGE {
+            return None;
+        }
+
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        let max_edge = max_edge.clamp(16, MAX_DECODED_ICON_EDGE);
         let (w, h) = (img.width(), img.height());
         if w == 0 || h == 0 {
             return None;
@@ -448,6 +481,27 @@ impl IconCache {
     }
 }
 
+/// Shared invisible/BiDi control filter used by both multi-line and single-line sanitizers.
+#[inline]
+fn is_unsafe_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Sanitize control characters and truncate `input` to at most `max_bytes` UTF-8 bytes
 /// on a valid `char` boundary. Appends `"…"` (3 bytes) when truncated if `max_bytes >= 3`.
 pub fn sanitize_and_truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -480,8 +534,7 @@ pub fn sanitize_and_truncate_utf8(input: &str, max_bytes: usize) -> String {
                 prev_was_cr = false;
                 None
             }
-            // Strip Unicode bidirectional override controls (trojan-source / UI spoofing).
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
+            c if is_unsafe_format_char(c) => {
                 prev_was_cr = false;
                 None
             }
@@ -536,7 +589,7 @@ pub fn sanitize_single_line(input: &str, max_bytes: usize) -> String {
     let mut truncated = false;
 
     for ch in input.chars() {
-        if matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+        if is_unsafe_format_char(ch) || matches!(ch, '\u{200D}' | '\u{2800}' | '\u{3164}') {
             continue;
         }
         if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_whitespace() {

@@ -21,6 +21,10 @@ use crate::platform::NotificationImage;
 const MAX_TOAST_XML_BYTES: usize = 256 * 1024;
 /// Maximum local image file size read into memory (4 MiB).
 const MAX_IMAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of `<image>` tags parsed from one toast XML payload.
+const MAX_IMAGE_CANDIDATES: usize = 16;
+/// Maximum local filesystem probes attempted per toast notification.
+const MAX_IMAGE_PROBES: usize = 4;
 
 /// Parsed `<image>` candidate extracted from a Windows toast XML payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,20 +74,41 @@ pub fn extract_custom_notification_image(notification_id: u32) -> Option<Extract
 /// payload (avoids a second `wpndatabase.db` open when the caller already fetched `Payload`).
 pub fn extract_custom_image_from_xml(xml: &str) -> Option<ExtractedToastImage> {
     let candidates = parse_toast_image_candidates(xml);
+    let mut probes = 0usize;
     for candidate in candidates {
+        if probes >= MAX_IMAGE_PROBES {
+            break;
+        }
         let Some(local_path) = resolve_local_image_path(&candidate.src) else {
             continue;
         };
+        probes += 1;
         let Some(bytes) = read_local_image_bytes(&local_path) else {
             continue;
         };
+        if !has_supported_image_magic(&bytes) {
+            continue;
+        }
         let key = content_icon_key(&bytes, candidate.circle_crop);
         return Some(ExtractedToastImage {
-            image: NotificationImage::custom(key, bytes, candidate.circle_crop),
+            image: NotificationImage::custom_with_placement(
+                key,
+                bytes,
+                candidate.circle_crop,
+                candidate.placement == ImagePlacement::AppLogoOverride,
+            ),
             placement: candidate.placement,
         });
     }
     None
+}
+
+/// Fast magic-byte check matching our enabled `image` decoders (`png`, `jpeg`, `bmp`, `ico`).
+fn has_supported_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
 }
 
 /// Extract `(title, body)` text elements from Windows ToastGeneric XML without an XML crate.
@@ -324,19 +349,15 @@ impl std::fmt::Debug for WpnToastRow {
     }
 }
 
-/// Build a stable, privacy-safe content-addressed cache key (`"img:<fnv64_hex>"` or
-/// `"img:<fnv64_hex>:c"` for circular-cropped avatars) so repeated notifications from the same
-/// sender reuse one decoded `AppIcon` and GPU/CPU texture slot without leaking file paths.
+/// Build a stable, privacy-safe SHA-256 content-addressed cache key (`"img:<sha256_hex>"` or
+/// `"img:<sha256_hex>:c"` for circular-cropped avatars) so repeated notifications from the same
+/// sender reuse one decoded `AppIcon` without FNV-1a collision risk or leaking file paths.
 pub fn content_icon_key(bytes: &[u8], circle_crop: bool) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let digest = github_auto_updater::sha256::sha256_hex(bytes);
     if circle_crop {
-        format!("img:{h:016x}:c")
+        format!("img:{digest}:c")
     } else {
-        format!("img:{h:016x}")
+        format!("img:{digest}")
     }
 }
 
@@ -383,7 +404,17 @@ pub fn parse_toast_image_candidates(xml: &str) -> Vec<ToastImageCandidate> {
             let attr_start = tag_start + 5;
             if let Some(tag_end) = find_tag_end(bytes, attr_start) {
                 if let Some(cand) = parse_image_tag_attrs(&xml[attr_start..tag_end]) {
-                    out.push(cand);
+                    if out.len() < MAX_IMAGE_CANDIDATES {
+                        out.push(cand);
+                    } else if let Some((worst_idx, _)) = out
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .max_by_key(|(_, c)| c.placement)
+                        && cand.placement < out[worst_idx].placement
+                    {
+                        out[worst_idx] = cand;
+                    }
                 }
                 i = tag_end + 1;
                 continue;
@@ -524,7 +555,11 @@ fn unescape_xml_entities_into(input: &str, out: &mut String) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        // Search raw bytes (ASCII `b';'` is always a valid UTF-8 boundary) to prevent panics
+        // when multibyte UTF-8 straddles byte offset 12, and bound scan to avoid O(n^2) DoS.
+        let after_bytes = after.as_bytes();
+        let search_window = &after_bytes[..after_bytes.len().min(12)];
+        if let Some(semi) = search_window.iter().position(|&b| b == b';') {
             let entity = &after[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -593,22 +628,81 @@ pub fn resolve_local_image_path(src: &str) -> Option<PathBuf> {
         trimmed.replace('/', "\\")
     };
 
-    // Must be a local Windows drive-rooted path (`X:\...`), never relative or UNC.
+    // Must be a local Windows drive-rooted path (`X:\...`), never relative, UNC, ADS, or NUL.
     let raw_bytes = raw_path.as_bytes();
     if raw_bytes.len() < 4
         || !raw_bytes[0].is_ascii_alphabetic()
         || raw_bytes[1] != b':'
         || raw_bytes[2] != b'\\'
+        || raw_bytes.contains(&0)
+        || raw_path[2..].contains(':')
     {
         return None;
     }
 
     let path = PathBuf::from(&raw_path);
-    // Reject any `..` parent traversal component.
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
+    // Reject any `..` parent traversal component or reserved DOS device name.
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.ends_with('.') || s.ends_with(' ') {
+                    return None;
+                }
+                let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+                if matches!(
+                    stem.as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "CONIN$"
+                        | "CONOUT$"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                ) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
     }
+    // Live `GetDriveTypeW == DRIVE_FIXED` enforcement runs inside `read_local_image_bytes`.
     Some(path)
+}
+
+#[cfg(target_os = "windows")]
+fn is_fixed_local_drive(root: &str) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 drive root (e.g. `C:\`).
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_fixed_local_drive(_root: &str) -> bool {
+    true
 }
 
 fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -646,17 +740,157 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Read a bounded local image file (1 B ..= 4 MiB, regular file only).
+/// Read a bounded local image file (1 B ..= 4 MiB, regular fixed-disk file, zero symlink/reparse
+/// traversal, zero UNC redirect via ancestor junctions, and single-handle read eliminating TOCTOU).
+#[cfg(target_os = "windows")]
 pub fn read_local_image_bytes(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    use std::ffi::c_void;
+    use std::io::Read as _;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let path_str = path.to_str()?;
+    if path_str.len() < 4
+        || !path_str.as_bytes()[0].is_ascii_alphabetic()
+        || path_str.as_bytes()[1] != b':'
+        || path_str.as_bytes()[2] != b'\\'
+        || !is_fixed_local_drive(&path_str[..3])
+    {
+        return None;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Valid NUL-terminated UTF-16 path; opens existing file without following final reparse point.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw_handle.is_null() || raw_handle as isize == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // Wrap immediately in `std::fs::File` so the handle is always closed on every exit path.
+    // SAFETY: `raw_handle` is a valid, exclusively owned Win32 file handle.
+    let file = unsafe { std::fs::File::from_raw_handle(raw_handle.cast::<c_void>()) };
+
+    // SAFETY: `raw_handle` stays live while `file` is in scope.
+    let file_type = unsafe { GetFileType(raw_handle) };
+    if file_type != FILE_TYPE_DISK {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: Valid open handle and properly sized output struct.
+    if unsafe { GetFileInformationByHandle(raw_handle, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: Initialized by `GetFileInformationByHandle` returning non-zero.
+    let info = unsafe { info.assume_init() };
+    if (info.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+        return None;
+    }
+    let file_len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    if file_len == 0 || file_len > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+
+    // Reject ancestor-junction redirects to UNC shares (`\\?\UNC\...`).
+    let mut final_buf = [0u16; 512];
+    // SAFETY: Valid handle and writable UTF-16 buffer.
+    let n = unsafe { GetFinalPathNameByHandleW(raw_handle, final_buf.as_mut_ptr(), final_buf.len() as u32, 0) };
+    if n == 0 || (n as usize) >= final_buf.len() {
+        return None;
+    }
+    let final_path = String::from_utf16_lossy(&final_buf[..n as usize]);
+    let upper = final_path.to_ascii_uppercase();
+    if upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\\UNC\") {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(file_len.min(MAX_IMAGE_FILE_BYTES) as usize);
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_local_image_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
     let len = meta.len();
     if len == 0 || len > MAX_IMAGE_FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.is_empty() || (bytes.len() as u64) > MAX_IMAGE_FILE_BYTES {
         return None;
     }
@@ -1004,7 +1238,7 @@ SELECT n.Id, n.ArrivalTime, COALESCE(h.PrimaryId, ''), \
 n.Payload \
 FROM Notification n \
 LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
-WHERE n.Type = 'toast' AND n.Id > ?1 AND n.Payload IS NOT NULL \
+WHERE n.Type = 'toast' AND n.Id > ?1 AND n.Payload IS NOT NULL AND typeof(n.Payload) IN ('text','blob') AND length(n.Payload) <= 262144 \
 ORDER BY n.Id ASC LIMIT ?2\0";
             stream_toast_rows(&self.db, SQL, Some(i64::from(after_id)), limit.clamp(1, 128) as i64, on_row)
         }
@@ -1021,7 +1255,7 @@ SELECT n.Id, n.ArrivalTime, COALESCE(h.PrimaryId, ''), \
 n.Payload \
 FROM Notification n \
 LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
-WHERE n.Type = 'toast' AND n.Payload IS NOT NULL \
+WHERE n.Type = 'toast' AND n.Payload IS NOT NULL AND typeof(n.Payload) IN ('text','blob') AND length(n.Payload) <= 262144 \
 ORDER BY n.Id DESC LIMIT ?1\0";
             stream_toast_rows(&self.db, SQL, None, limit.clamp(1, 128) as i64, on_row)
         }
@@ -1033,7 +1267,7 @@ ORDER BY n.Id DESC LIMIT ?1\0";
         let db_guard = open_wpndb_readonly(50)?;
 
         const SQL: &[u8] =
-            b"SELECT Payload FROM Notification WHERE Id = ?1 AND Payload IS NOT NULL ORDER BY ArrivalTime DESC LIMIT 1\0";
+            b"SELECT Payload FROM Notification WHERE Type = 'toast' AND Id = ?1 AND Payload IS NOT NULL AND typeof(Payload) IN ('text','blob') AND length(Payload) <= 262144 ORDER BY ArrivalTime DESC LIMIT 1\0";
         let mut stmt: *mut c_void = ptr::null_mut();
         // SAFETY: `SQL` is NUL-terminated UTF-8, `stmt` receives the prepared statement.
         let prep_rc = unsafe {
@@ -1193,6 +1427,22 @@ mod tests {
 
         assert_eq!(cands[2].placement, ImagePlacement::Inline);
         assert_eq!(cands[2].src, r"C:\Users\Test\inline.png");
+
+        // Multibyte UTF-8 straddling byte offset 12 after `&` must never panic.
+        let (t_utf8, b_utf8) = parse_toast_text("<toast><text>A&amp;B日本語テスト</text><text>x&B日本語テスト;y</text></toast>");
+        assert_eq!(t_utf8, "A&B日本語テスト");
+        assert_eq!(b_utf8, "x&B日本語テスト;y");
+
+        // 17 inline images must not evict a subsequent high-priority `appLogoOverride`.
+        let mut many = String::from("<toast>");
+        for idx in 0..17 {
+            many.push_str(&format!(r#"<image src="C:\inline\{idx}.png"/>"#));
+        }
+        many.push_str(r#"<image placement="appLogoOverride" src="C:\avatar.png"/></toast>"#);
+        let parsed_many = parse_toast_image_candidates(&many);
+        assert_eq!(parsed_many.len(), MAX_IMAGE_CANDIDATES);
+        assert_eq!(parsed_many[0].placement, ImagePlacement::AppLogoOverride);
+        assert_eq!(parsed_many[0].src, r"C:\avatar.png");
     }
 
     #[test]
@@ -1209,6 +1459,12 @@ mod tests {
             resolve_local_image_path("file://localhost/D:/Icons/%E3%83%86%E3%82%B9%E3%83%88.png"),
             Some(PathBuf::from("D:\\Icons\\テスト.png"))
         );
+        // Reject ADS streams, reserved DOS device names, trailing dots/spaces, and NUL bytes.
+        assert_eq!(resolve_local_image_path(r"C:\Users\a.png:stream"), None);
+        assert_eq!(resolve_local_image_path(r"C:\Users\CON.png"), None);
+        assert_eq!(resolve_local_image_path(r"C:\COM1\icon.png"), None);
+        assert_eq!(resolve_local_image_path("file:///C:/Users/a%00.png"), None);
+        assert_eq!(resolve_local_image_path(r"C:\Users\bad.\a.png"), None);
 
         // Must reject remote HTTP/HTTPS, UNC shares, relative/appx assets, data URIs, and `..`.
         for rejected in [

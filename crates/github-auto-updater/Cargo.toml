@@ -1,0 +1,9 @@
+[package]
+name = "github-auto-updater"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "Reusable, zero-dependency GitHub Releases auto-updater with SHA-256 verification and atomic Windows self-replacement"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

@@ -12,6 +12,36 @@ pub struct AppConfig {
     pub overlay: OverlayConfig,
     pub behavior: BehaviorConfig,
     pub filter: FilterConfig,
+    pub updates: UpdateConfig,
+}
+
+/// When a verified update downloaded from GitHub Releases should be installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateInstallTiming {
+    /// Download, verify, show a popup, and restart right away during the same startup.
+    #[default]
+    SameStartup,
+    /// Download and verify in the background, then apply automatically on the next startup.
+    NextStartup,
+}
+
+/// GitHub Releases auto-update settings persisted in RON configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Automatically check GitHub Releases on startup and download verified updates.
+    pub enabled: bool,
+    /// Whether verified updates install immediately (`SameStartup`) or on next launch (`NextStartup`).
+    pub install_timing: UpdateInstallTiming,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            install_timing: UpdateInstallTiming::SameStartup,
+        }
+    }
 }
 
 /// Transition animation style for notification entry, exit, or queued promotion.
@@ -321,7 +351,16 @@ impl AppConfig {
 
     /// Parse a RON string into a validated `AppConfig`.
     pub fn from_ron_str(source: &str) -> Result<Self, ConfigError> {
+        const MAX_FILTER_ENTRIES: usize = 256;
         let cfg: Self = ron::from_str(source).map_err(ConfigError::Parse)?;
+        if cfg.filter.allowlist.len() > MAX_FILTER_ENTRIES
+            || cfg.filter.blocklist.len() > MAX_FILTER_ENTRIES
+        {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "filter allowlist/blocklist exceeds 256 entries",
+            )));
+        }
         Ok(cfg.validated())
     }
 
@@ -333,11 +372,26 @@ impl AppConfig {
 
     /// Load configuration from `path`, or return validated defaults if the file does not exist.
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
-        match fs::read_to_string(path) {
-            Ok(contents) => Self::from_ron_str(&contents),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default().validated()),
-            Err(err) => Err(ConfigError::Io(err)),
+        use std::io::Read as _;
+        const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default().validated());
+            }
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
+        let mut contents = String::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut contents)
+            .map_err(ConfigError::Io)?;
+        if (contents.len() as u64) > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "config file exceeds 256 KiB limit",
+            )));
         }
+        Self::from_ron_str(&contents)
     }
 
     /// Atomically write configuration to `path`, creating parent directories as needed.
@@ -489,5 +543,7 @@ mod tests {
         let parsed: AppConfig = ron::from_str(legacy_ron).expect("parse legacy RON");
         assert_eq!(parsed.behavior.listener_backend, ListenerBackendMode::Auto);
         assert_eq!(parsed.behavior.display_duration_ms, 4000);
+        assert!(parsed.updates.enabled);
+        assert_eq!(parsed.updates.install_timing, UpdateInstallTiming::SameStartup);
     }
 }

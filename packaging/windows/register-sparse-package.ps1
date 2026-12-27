@@ -21,7 +21,7 @@ $StageDir = Join-Path $RepoRoot "target\msix-stage"
 $MsixPath = Join-Path $RepoRoot "target\NexaVR.Notifications.msix"
 
 if ($Unregister) {
-    Get-AppxPackage -Name "NexaVR.Notifications" | Remove-AppxPackage
+    Get-AppxPackage -Name "NexaVR.Notifications" -Publisher "CN=NexaVRDev" | Remove-AppxPackage
     Write-Host "Unregistered NexaVR.Notifications sparse package."
     exit 0
 }
@@ -33,8 +33,8 @@ if (-not (Test-Path $ExePath)) {
 # Locate Windows SDK tools (makeappx.exe and signtool.exe).
 $SdkBinRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
 $SdkDir = Get-ChildItem $SdkBinRoot -Directory |
-    Sort-Object Name -Descending |
-    Where-Object { Test-Path (Join-Path $_.FullName "x64\makeappx.exe") } |
+    Where-Object { ($_.Name -as [version]) -ne $null -and (Test-Path (Join-Path $_.FullName "x64\makeappx.exe")) } |
+    Sort-Object { [version]$_.Name } -Descending |
     Select-Object -First 1
 
 if (-not $SdkDir) {
@@ -65,12 +65,17 @@ New-PlaceholderPng (Join-Path $StageDir "Assets\Square44x44Logo.png") 44
 New-PlaceholderPng (Join-Path $StageDir "Assets\Square150x150Logo.png") 150
 
 if (Test-Path $MsixPath) { Remove-Item $MsixPath -Force }
-& $MakeAppx pack /d $StageDir /p $MsixPath /nv
+& $MakeAppx pack /d $StageDir /p $MsixPath
 if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
 
 # Create or reuse local development code-signing certificate matching CN=NexaVRDev.
 $Cert = Get-ChildItem Cert:\CurrentUser\My |
-    Where-Object { $_.Subject -eq "CN=NexaVRDev" -and $_.NotAfter -gt (Get-Date) } |
+    Where-Object {
+        $_.Subject -eq "CN=NexaVRDev" -and
+        $_.HasPrivateKey -and
+        $_.NotAfter -gt (Get-Date) -and
+        ($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq "1.3.6.1.5.5.7.3.3" })
+    } |
     Select-Object -First 1
 
 if (-not $Cert) {
@@ -89,8 +94,8 @@ if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITC
 
 Write-Host ""
 Write-Host "Sparse package built and signed at: $MsixPath"
-Write-Host "Note: If Add-AppxPackage reports an untrusted publisher, export and trust the"
-Write-Host "CN=NexaVRDev certificate in LocalMachine\TrustedPeople (requires elevation once)."
+Write-Host "Note: For local development only, enable Windows Developer Mode."
+Write-Host "Do NOT trust self-signed CN=NexaVRDev certificates in LocalMachine\TrustedPeople."
 Write-Host ""
 
 Add-AppxPackage -Path $MsixPath -ExternalLocation $ExternalDir

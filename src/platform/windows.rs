@@ -112,6 +112,35 @@ pub fn register_sparse_identity_for_current_exe() -> Result<PathBuf, PlatformErr
     let exe_dir = exe_path.parent().ok_or_else(|| {
         PlatformError::Os("current executable has no parent directory".into())
     })?;
+    let exe_dir_raw = exe_dir.to_string_lossy();
+    let exe_dir_clean = exe_dir_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&exe_dir_raw);
+    if exe_dir_clean.starts_with(r"\\") || exe_dir_clean.to_ascii_uppercase().starts_with(r"UNC\") {
+        return Err(PlatformError::Os(
+            "refusing to register Windows Package Identity from a UNC network share".into(),
+        ));
+    }
+    if exe_dir_clean.len() < 3
+        || !exe_dir_clean.as_bytes()[0].is_ascii_alphabetic()
+        || exe_dir_clean.as_bytes()[1] != b':'
+    {
+        return Err(PlatformError::Os(
+            "refusing to register Windows Package Identity from a non-drive location".into(),
+        ));
+    }
+    let root = format!("{}\\", &exe_dir_clean[..2]);
+    let root_w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    // SAFETY: `root_w` is NUL-terminated UTF-16 drive root (e.g. `C:\`).
+    if unsafe { GetDriveTypeW(root_w.as_ptr()) } != 3 {
+        return Err(PlatformError::Os(
+            "refusing to register Windows Package Identity from a non-fixed drive".into(),
+        ));
+    }
     let exe_name = exe_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -264,7 +293,9 @@ fn identity_stage_dir() -> Result<PathBuf, PlatformError> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .ok_or_else(|| {
+            PlatformError::Os("LOCALAPPDATA is unset; refusing shared temp directory".into())
+        })?;
     Ok(base.join("vr-notifications").join("identity"))
 }
 
@@ -1420,15 +1451,16 @@ fn extract_notification(
         } else {
             None
         }
-    };
+    }
+    .filter(NotificationImage::within_inflight_budget);
 
     Some((
         Notification {
             id,
-            app_id,
-            app_name,
-            title,
-            body,
+            app_id: sanitize_single_line(&app_id, 256),
+            app_name: sanitize_single_line(&app_name, 128),
+            title: sanitize_single_line(&title, 2_048),
+            body: crate::notification::sanitize_and_truncate_utf8(&body, 65_536),
             created_at,
             icon_key: None,
         },
@@ -1463,11 +1495,20 @@ fn extract_toast_text(user_notif: &UserNotification) -> (String, String) {
         }
         if idx == 0 && title.is_empty() {
             title = s;
-        } else {
+        } else if body.len() < 65_536 {
             if !body.is_empty() {
                 body.push('\n');
             }
-            body.push_str(&s);
+            let remaining = 65_536usize.saturating_sub(body.len());
+            if s.len() <= remaining {
+                body.push_str(&s);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                body.push_str(&s[..end]);
+            }
         }
     }
     (title, body)

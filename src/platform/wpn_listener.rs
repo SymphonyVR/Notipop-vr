@@ -501,7 +501,9 @@ fn emit_toast_row(
 
     let app_name = resolved_name.unwrap_or_else(|| friendly_app_name_from_aumid(&row.app_id));
     let created_at = windows_filetime_to_system_time(row.arrival_time_100ns);
-    let icon = custom_icon.or(shell_icon);
+    let icon = custom_icon
+        .or(shell_icon)
+        .filter(NotificationImage::within_inflight_budget);
 
     if tracked_emitted.len() >= MAX_TRACKED_EMITTED_IDS {
         tracked_emitted.pop_front();

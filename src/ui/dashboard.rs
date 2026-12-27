@@ -24,9 +24,12 @@ use nexa_render_core::{
 };
 use nexa_render_cpu::{PreparedText, TexturePixelMirror, render_frame_with_background};
 
-use crate::config::{AppConfig, ListenerBackendMode, PrivacyMode, TransitionStyle};
+use crate::config::{
+    AppConfig, ListenerBackendMode, PrivacyMode, TransitionStyle, UpdateInstallTiming,
+};
 use crate::platform::BackendStatus;
 use crate::ui::layout::PixelRect;
+use crate::updater::{GITHUB_REPO, UpdateStatus};
 use crate::vr::DashboardEvent;
 
 pub const DASHBOARD_WIDTH: u32 = 1024;
@@ -90,6 +93,7 @@ pub enum DashboardTab {
     Placement,
     Appearance,
     Animation,
+    Updates,
 }
 
 /// Unambiguous 4-state Apply / Save indicator displayed in the footer.
@@ -141,6 +145,7 @@ pub enum ControlId {
     TabPlacement,
     TabAppearance,
     TabAnimation,
+    TabUpdates,
     // Placement sliders (6)
     SliderPosX,
     SliderPosY,
@@ -181,6 +186,13 @@ pub enum ControlId {
     AnimQueuedFade,
     AnimQueuedPop,
     AnimPreviewPlay,
+    // Updates tab controls (6)
+    UpdateAutoOn,
+    UpdateAutoOff,
+    UpdateSameStartup,
+    UpdateNextStartup,
+    UpdateCheckNow,
+    UpdateInstallNow,
     // Persistent footer buttons (5)
     FooterPreview,
     FooterRevert,
@@ -212,22 +224,71 @@ struct ButtonSpec {
 const MAX_SLIDER_ROWS: usize = 6;
 const MAX_SUB_BUTTONS: usize = 5;
 
-// Header tabs (y = 92..138).
+// Header tabs (y = 92..138, 4 tabs spanning x = 40..980 cleanly).
 const TAB_PLACEMENT_BTN: ButtonSpec = ButtonSpec {
     id: ControlId::TabPlacement,
     label: "Placement & Size",
-    rect: PixelRect { x: 40, y: 92, w: 260, h: 46 },
+    rect: PixelRect { x: 40, y: 92, w: 256, h: 46 },
 };
 const TAB_APPEARANCE_BTN: ButtonSpec = ButtonSpec {
     id: ControlId::TabAppearance,
     label: "Appearance & Behavior",
-    rect: PixelRect { x: 312, y: 92, w: 300, h: 46 },
+    rect: PixelRect { x: 308, y: 92, w: 296, h: 46 },
 };
 const TAB_ANIMATION_BTN: ButtonSpec = ButtonSpec {
     id: ControlId::TabAnimation,
     label: "Animation",
-    rect: PixelRect { x: 624, y: 92, w: 204, h: 46 },
+    rect: PixelRect { x: 616, y: 92, w: 180, h: 46 },
 };
+const TAB_UPDATES_BTN: ButtonSpec = ButtonSpec {
+    id: ControlId::TabUpdates,
+    label: "Updates",
+    rect: PixelRect { x: 808, y: 92, w: 172, h: 46 },
+};
+
+// Updates tab layout (y = 168..590).
+const UPDATE_CARD_RECT: PixelRect = PixelRect { x: 44, y: 168, w: 936, h: 108 };
+const UPDATE_VERSION_RECT: PixelRect = PixelRect { x: 68, y: 182, w: 480, h: 36 };
+const UPDATE_REPO_RECT: PixelRect = PixelRect { x: 548, y: 186, w: 408, h: 30 };
+const UPDATE_DOT_RECT: PixelRect = PixelRect { x: 68, y: 232, w: 12, h: 12 };
+const UPDATE_STATUS_RECT: PixelRect = PixelRect { x: 90, y: 222, w: 866, h: 34 };
+const UPDATE_AUTO_LABEL_RECT: PixelRect = PixelRect { x: 44, y: 312, w: 256, h: 36 };
+const UPDATE_TIMING_LABEL_RECT: PixelRect = PixelRect { x: 44, y: 384, w: 256, h: 36 };
+const UPDATE_TIMING_HINT_RECT: PixelRect = PixelRect { x: 760, y: 386, w: 220, h: 32 };
+const UPDATE_FOOTNOTE_RECT: PixelRect = PixelRect { x: 44, y: 536, w: 936, h: 34 };
+
+const UPDATE_BUTTONS: [ButtonSpec; 6] = [
+    ButtonSpec {
+        id: ControlId::UpdateAutoOn,
+        label: "Enabled",
+        rect: PixelRect { x: 312, y: 304, w: 210, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::UpdateAutoOff,
+        label: "Disabled",
+        rect: PixelRect { x: 534, y: 304, w: 210, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::UpdateSameStartup,
+        label: "Same Startup",
+        rect: PixelRect { x: 312, y: 376, w: 210, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::UpdateNextStartup,
+        label: "Next Startup",
+        rect: PixelRect { x: 534, y: 376, w: 210, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::UpdateCheckNow,
+        label: "Check Now",
+        rect: PixelRect { x: 44, y: 458, w: 260, h: 48 },
+    },
+    ButtonSpec {
+        id: ControlId::UpdateInstallNow,
+        label: "Install & Restart",
+        rect: PixelRect { x: 316, y: 458, w: 280, h: 48 },
+    },
+];
 
 const fn slider_row(
     row: u32,
@@ -441,6 +502,10 @@ pub struct DashboardAction {
     pub preview_toggled: bool,
     /// User clicked `Play Full Preview` / `Stop Preview` on the Animation tab.
     pub animation_preview_toggled: bool,
+    /// User clicked `Check Now` on the Updates tab.
+    pub update_check_requested: bool,
+    /// User clicked `Install & Restart` on the Updates tab.
+    pub update_install_requested: bool,
     /// User released a slider after changing distance or GUI width (defer HMD PPD resize until up).
     pub hmd_resize_pending: bool,
     /// User clicked `Apply` (promote `staged` -> `active` in memory, zero disk write).
@@ -467,6 +532,9 @@ pub struct DashboardState {
     pub staged: AppConfig,
     /// Live OS notification backend availability & active fallback status.
     pub backend_status: BackendStatus,
+    /// Live GitHub Releases auto-updater status displayed on the Updates tab.
+    pub update_status: UpdateStatus,
+    update_status_rev: u64,
     hovered: Option<ControlId>,
     dragging: Option<ControlId>,
     hmd_resize_dirty: bool,
@@ -483,6 +551,12 @@ impl DashboardState {
             last_save_error: false,
             staged: initial.clone(),
             backend_status: BackendStatus::default(),
+            update_status: if initial.updates.enabled {
+                UpdateStatus::Idle
+            } else {
+                UpdateStatus::Disabled
+            },
+            update_status_rev: 0,
             hovered: None,
             dragging: None,
             hmd_resize_dirty: false,
@@ -514,7 +588,21 @@ impl DashboardState {
         true
     }
 
-    /// Whether `id` is currently interactive (unavailable backends render gray & are non-selectable).
+    /// Sync live GitHub Releases updater status into the Updates tab.
+    pub fn set_update_status(&mut self, status: UpdateStatus) -> bool {
+        if self.update_status == status {
+            return false;
+        }
+        self.update_status = status;
+        self.update_status_rev = self.update_status_rev.wrapping_add(1);
+        if self.active && self.tab == DashboardTab::Updates {
+            self.needs_render = true;
+        }
+        true
+    }
+
+    /// Whether `id` is currently interactive (unavailable backends & busy/disabled update buttons
+    /// render gray & are non-selectable).
     pub fn is_control_enabled(&self, id: ControlId) -> bool {
         match id {
             ControlId::BackendAuto => {
@@ -522,6 +610,13 @@ impl DashboardState {
             }
             ControlId::BackendWinRt => self.backend_status.winrt_available,
             ControlId::BackendWpnDb => self.backend_status.wpndb_available,
+            ControlId::UpdateSameStartup | ControlId::UpdateNextStartup => {
+                self.staged.updates.enabled
+            }
+            ControlId::UpdateCheckNow => !self.update_status.is_busy(),
+            ControlId::UpdateInstallNow => {
+                self.update_status.can_install() && !self.update_status.is_busy()
+            }
             _ => true,
         }
     }
@@ -655,6 +750,9 @@ impl DashboardState {
         if contains_f32(TAB_ANIMATION_BTN.rect, x, y) {
             return Some(ControlId::TabAnimation);
         }
+        if contains_f32(TAB_UPDATES_BTN.rect, x, y) {
+            return Some(ControlId::TabUpdates);
+        }
         for btn in FOOTER_BUTTONS {
             if contains_f32(btn.rect, x, y) {
                 return Some(btn.id);
@@ -703,6 +801,13 @@ impl DashboardState {
                 }
                 if contains_f32(ANIM_PREVIEW_BTN.rect, x, y) {
                     return Some(ControlId::AnimPreviewPlay);
+                }
+            }
+            DashboardTab::Updates => {
+                for btn in UPDATE_BUTTONS {
+                    if contains_f32(btn.rect, x, y) {
+                        return self.is_control_enabled(btn.id).then_some(btn.id);
+                    }
                 }
             }
         }
@@ -794,6 +899,48 @@ impl DashboardState {
                     self.tab = DashboardTab::Animation;
                     self.needs_render = true;
                 }
+            }
+            ControlId::TabUpdates => {
+                if self.tab != DashboardTab::Updates {
+                    self.tab = DashboardTab::Updates;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::UpdateAutoOn => {
+                if !self.staged.updates.enabled {
+                    self.staged.updates.enabled = true;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::UpdateAutoOff => {
+                if self.staged.updates.enabled {
+                    self.staged.updates.enabled = false;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::UpdateSameStartup => {
+                if self.staged.updates.install_timing != UpdateInstallTiming::SameStartup {
+                    self.staged.updates.install_timing = UpdateInstallTiming::SameStartup;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::UpdateNextStartup => {
+                if self.staged.updates.install_timing != UpdateInstallTiming::NextStartup {
+                    self.staged.updates.install_timing = UpdateInstallTiming::NextStartup;
+                    self.last_save_error = false;
+                    self.needs_render = true;
+                }
+            }
+            ControlId::UpdateCheckNow => {
+                action.update_check_requested = true;
+                self.needs_render = true;
+            }
+            ControlId::UpdateInstallNow => {
+                action.update_install_requested = true;
+                self.needs_render = true;
             }
             ControlId::AnimEntryFade => {
                 if self.staged.overlay.entry_animation != TransitionStyle::Fade {
@@ -966,6 +1113,7 @@ impl DashboardState {
                 self.staged.behavior.autostart_with_steamvr =
                     defaults.behavior.autostart_with_steamvr;
                 self.staged.behavior.listener_backend = defaults.behavior.listener_backend;
+                self.staged.updates = defaults.updates;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -1138,6 +1286,7 @@ pub fn configs_match(a: &AppConfig, b: &AppConfig) -> bool {
         && a.behavior.privacy_mode == b.behavior.privacy_mode
         && a.behavior.autostart_with_steamvr == b.behavior.autostart_with_steamvr
         && a.behavior.listener_backend == b.behavior.listener_backend
+        && a.updates == b.updates
 }
 
 /// Snapshot of the last rendered dashboard UI state so subsequent reactive updates compute
@@ -1162,6 +1311,9 @@ struct DashboardSnapshot {
     exit_animation: TransitionStyle,
     queued_transition: TransitionStyle,
     animation_preview_playing: bool,
+    updates_enabled: bool,
+    update_timing: UpdateInstallTiming,
+    update_status_rev: u64,
     preview_enabled: bool,
     unapplied: bool,
     unsaved: bool,
@@ -1190,6 +1342,9 @@ impl Default for DashboardSnapshot {
             exit_animation: TransitionStyle::Pop,
             queued_transition: TransitionStyle::Fade,
             animation_preview_playing: false,
+            updates_enabled: true,
+            update_timing: UpdateInstallTiming::SameStartup,
+            update_status_rev: 0,
             preview_enabled: true,
             unapplied: false,
             unsaved: false,
@@ -1215,7 +1370,7 @@ pub struct DashboardRenderer {
     status_text_node: RenderNodeId,
     status_text_run: TextRunHandle,
 
-    tab_nodes: [RenderNodeId; 3],
+    tab_nodes: [RenderNodeId; 4],
     slider_track_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
     slider_fill_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
     slider_thumb_nodes: [RenderNodeId; MAX_SLIDER_ROWS],
@@ -1241,6 +1396,21 @@ pub struct DashboardRenderer {
     anim_preview_btn_text_node: RenderNodeId,
     anim_preview_btn_run: TextRunHandle,
     anim_preview_hint_node: RenderNodeId,
+
+    update_card_node: RenderNodeId,
+    update_version_node: RenderNodeId,
+    update_repo_node: RenderNodeId,
+    update_dot_node: RenderNodeId,
+    update_status_node: RenderNodeId,
+    update_status_run: TextRunHandle,
+    update_auto_label_node: RenderNodeId,
+    update_timing_label_node: RenderNodeId,
+    update_timing_hint_node: RenderNodeId,
+    update_timing_hint_run: TextRunHandle,
+    update_footnote_node: RenderNodeId,
+    update_btn_nodes: [RenderNodeId; 6],
+    update_btn_text_nodes: [RenderNodeId; 6],
+    update_btn_runs: [TextRunHandle; 6],
 
     footer_btn_nodes: [RenderNodeId; 5],
     footer_btn_runs: [TextRunHandle; 5],
@@ -1381,6 +1551,7 @@ impl DashboardRenderer {
             create_button_node(&mut world, TAB_PLACEMENT_BTN, 20),
             create_button_node(&mut world, TAB_APPEARANCE_BTN, 24),
             create_button_node(&mut world, TAB_ANIMATION_BTN, 28),
+            create_button_node(&mut world, TAB_UPDATES_BTN, 32),
         ];
 
         // Slider rows (max 6 slots reused cleanly across both tabs).
@@ -1567,6 +1738,126 @@ impl DashboardRenderer {
             },
         );
 
+        // Updates tab nodes (hidden on other tabs, PaintKey orders 250..290).
+        let update_card_node = world.create_node(spatial_from_rect(UPDATE_CARD_RECT, false));
+        world.set_panel(
+            update_card_node,
+            solid_panel(SURFACE_PANEL, 12.0, 250, Some(BORDER_SUBTLE)),
+        );
+        let update_version_node = world.create_node(spatial_from_rect(UPDATE_VERSION_RECT, false));
+        let update_version_run =
+            world.create_text_run(Arc::from(concat!("Notipop-VR v", env!("CARGO_PKG_VERSION"))));
+        world.set_text(
+            update_version_node,
+            TextInstance {
+                run: update_version_run,
+                style: TextStyle {
+                    font_size: 24.0,
+                    color: TEXT_PRIMARY,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 251, layer: 0 },
+            },
+        );
+        let update_repo_node = world.create_node(spatial_from_rect(UPDATE_REPO_RECT, false));
+        let update_repo_run = world.create_text_run(Arc::from(GITHUB_REPO));
+        world.set_text(
+            update_repo_node,
+            TextInstance {
+                run: update_repo_run,
+                style: TextStyle {
+                    font_size: 16.0,
+                    color: TEXT_MUTED,
+                    alignment: TextAlign::Right,
+                },
+                paint_key: PaintKey { order: 252, layer: 0 },
+            },
+        );
+        let update_dot_node = world.create_node(spatial_from_rect(UPDATE_DOT_RECT, false));
+        let update_status_node = world.create_node(spatial_from_rect(UPDATE_STATUS_RECT, false));
+        let update_status_run = world.create_text_run(Arc::from("Not checked yet"));
+
+        let update_auto_label_node =
+            world.create_node(spatial_from_rect(UPDATE_AUTO_LABEL_RECT, false));
+        let update_auto_label_run = world.create_text_run(Arc::from("Auto-Update"));
+        world.set_text(
+            update_auto_label_node,
+            TextInstance {
+                run: update_auto_label_run,
+                style: TextStyle {
+                    font_size: 22.0,
+                    color: TEXT_PRIMARY,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 255, layer: 0 },
+            },
+        );
+        let update_timing_label_node =
+            world.create_node(spatial_from_rect(UPDATE_TIMING_LABEL_RECT, false));
+        let update_timing_label_run = world.create_text_run(Arc::from("Install Timing"));
+        world.set_text(
+            update_timing_label_node,
+            TextInstance {
+                run: update_timing_label_run,
+                style: TextStyle {
+                    font_size: 22.0,
+                    color: TEXT_PRIMARY,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 256, layer: 0 },
+            },
+        );
+        let update_timing_hint_node =
+            world.create_node(spatial_from_rect(UPDATE_TIMING_HINT_RECT, false));
+        let update_timing_hint_run = world.create_text_run(Arc::from("Restarts right away"));
+        world.set_text(
+            update_timing_hint_node,
+            TextInstance {
+                run: update_timing_hint_run,
+                style: TextStyle {
+                    font_size: 16.0,
+                    color: TEXT_MUTED,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 257, layer: 0 },
+            },
+        );
+        let update_footnote_node =
+            world.create_node(spatial_from_rect(UPDATE_FOOTNOTE_RECT, false));
+        let update_footnote_run = world.create_text_run(Arc::from(
+            "Hybrid Ed25519 + SLH-DSA (FIPS 205) + SHA-256 supply-chain verification",
+        ));
+        world.set_text(
+            update_footnote_node,
+            TextInstance {
+                run: update_footnote_run,
+                style: TextStyle {
+                    font_size: 16.0,
+                    color: TEXT_MUTED,
+                    alignment: TextAlign::Left,
+                },
+                paint_key: PaintKey { order: 258, layer: 0 },
+            },
+        );
+        let update_btn_nodes: [RenderNodeId; 6] = std::array::from_fn(|i| {
+            world.create_node(spatial_from_rect(UPDATE_BUTTONS[i].rect, false))
+        });
+        let update_btn_text_nodes: [RenderNodeId; 6] = std::array::from_fn(|i| {
+            let r = UPDATE_BUTTONS[i].rect;
+            world.create_node(spatial_from_rect(
+                PixelRect {
+                    x: r.x + 8,
+                    y: r.y + 4,
+                    w: r.w - 16,
+                    h: r.h - 14,
+                },
+                false,
+            ))
+        });
+        let update_btn_runs: [TextRunHandle; 6] = std::array::from_fn(|i| {
+            world.create_text_run(Arc::from(UPDATE_BUTTONS[i].label))
+        });
+
         // Persistent footer buttons.
         let footer_btn_nodes: [RenderNodeId; 5] = std::array::from_fn(|i| {
             world.create_node(spatial_from_rect(FOOTER_BUTTONS[i].rect, true))
@@ -1635,6 +1926,20 @@ impl DashboardRenderer {
             anim_preview_btn_text_node,
             anim_preview_btn_run,
             anim_preview_hint_node,
+            update_card_node,
+            update_version_node,
+            update_repo_node,
+            update_dot_node,
+            update_status_node,
+            update_status_run,
+            update_auto_label_node,
+            update_timing_label_node,
+            update_timing_hint_node,
+            update_timing_hint_run,
+            update_footnote_node,
+            update_btn_nodes,
+            update_btn_text_nodes,
+            update_btn_runs,
             footer_btn_nodes,
             footer_btn_runs,
             cpu_words: vec![0u32; pixel_count],
@@ -1699,10 +2004,14 @@ impl DashboardRenderer {
         let exit_animation = state.staged.overlay.exit_animation;
         let queued_transition = state.staged.overlay.queued_transition;
         let anim_playing = state.animation_preview_playing;
+        let updates_enabled = state.staged.updates.enabled;
+        let update_timing = state.staged.updates.install_timing;
+        let update_status_rev = state.update_status_rev;
         let sliders: &[SliderSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_SLIDERS,
             DashboardTab::Appearance => &APPEARANCE_SLIDERS,
             DashboardTab::Animation => &ANIMATION_SLIDERS,
+            DashboardTab::Updates => &[],
         };
         let mut slider_vals = [0.0f32; MAX_SLIDER_ROWS];
         for (i, spec) in sliders.iter().enumerate() {
@@ -1758,6 +2067,7 @@ impl DashboardRenderer {
             (TAB_PLACEMENT_BTN, state.tab == DashboardTab::Placement),
             (TAB_APPEARANCE_BTN, state.tab == DashboardTab::Appearance),
             (TAB_ANIMATION_BTN, state.tab == DashboardTab::Animation),
+            (TAB_UPDATES_BTN, state.tab == DashboardTab::Updates),
         ];
         for (i, (spec, is_selected)) in tab_specs.iter().enumerate() {
             let now_hov = hovered == Some(spec.id);
@@ -1914,7 +2224,7 @@ impl DashboardRenderer {
         let sub_buttons: &[ButtonSpec] = match state.tab {
             DashboardTab::Placement => &PLACEMENT_PRESETS,
             DashboardTab::Appearance => &APPEARANCE_TOGGLES,
-            DashboardTab::Animation => &[],
+            DashboardTab::Animation | DashboardTab::Updates => &[],
         };
         for i in 0..MAX_SUB_BUTTONS {
             if let Some(spec) = sub_buttons.get(i) {
@@ -2132,7 +2442,7 @@ impl DashboardRenderer {
                     }
                 }
             }
-            DashboardTab::Placement | DashboardTab::Animation if full_frame => {
+            DashboardTab::Placement | DashboardTab::Animation | DashboardTab::Updates if full_frame => {
                 self.world.update_node(
                     self.backend_label_node,
                     spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false),
@@ -2148,7 +2458,7 @@ impl DashboardRenderer {
                     );
                 }
             }
-            DashboardTab::Placement | DashboardTab::Animation => {}
+            DashboardTab::Placement | DashboardTab::Animation | DashboardTab::Updates => {}
         }
 
         // 4c. Update Animation tab style selectors & full-animation preview button.
@@ -2287,7 +2597,7 @@ impl DashboardRenderer {
                     }
                 }
             }
-            DashboardTab::Placement | DashboardTab::Appearance if full_frame => {
+            DashboardTab::Placement | DashboardTab::Appearance | DashboardTab::Updates if full_frame => {
                 let hidden = spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false);
                 for &n in &self.anim_label_nodes {
                     self.world.update_node(n, hidden);
@@ -2300,7 +2610,192 @@ impl DashboardRenderer {
                 self.world.update_node(self.anim_preview_btn_text_node, hidden);
                 self.world.update_node(self.anim_preview_hint_node, hidden);
             }
-            DashboardTab::Placement | DashboardTab::Appearance => {}
+            DashboardTab::Placement | DashboardTab::Appearance | DashboardTab::Updates => {}
+        }
+
+        // 4d. Update GitHub Auto-Updater tab.
+        match state.tab {
+            DashboardTab::Updates => {
+                if full_frame {
+                    self.world
+                        .update_node(self.update_card_node, spatial_from_rect(UPDATE_CARD_RECT, true));
+                    self.world.update_node(
+                        self.update_version_node,
+                        spatial_from_rect(UPDATE_VERSION_RECT, true),
+                    );
+                    self.world
+                        .update_node(self.update_repo_node, spatial_from_rect(UPDATE_REPO_RECT, true));
+                    self.world
+                        .update_node(self.update_dot_node, spatial_from_rect(UPDATE_DOT_RECT, true));
+                    self.world.update_node(
+                        self.update_status_node,
+                        spatial_from_rect(UPDATE_STATUS_RECT, true),
+                    );
+                    self.world.update_node(
+                        self.update_auto_label_node,
+                        spatial_from_rect(UPDATE_AUTO_LABEL_RECT, true),
+                    );
+                    self.world.update_node(
+                        self.update_timing_label_node,
+                        spatial_from_rect(UPDATE_TIMING_LABEL_RECT, true),
+                    );
+                    self.world.update_node(
+                        self.update_timing_hint_node,
+                        spatial_from_rect(UPDATE_TIMING_HINT_RECT, true),
+                    );
+                    self.world.update_node(
+                        self.update_footnote_node,
+                        spatial_from_rect(UPDATE_FOOTNOTE_RECT, true),
+                    );
+                }
+                if full_frame || self.prev.update_status_rev != update_status_rev {
+                    let (dot_col, txt_col) = update_status_colors(&state.update_status);
+                    self.world
+                        .set_panel(self.update_dot_node, solid_panel(dot_col, 6.0, 253, None));
+                    state.update_status.write_short_label(&mut self.scratch_val);
+                    set_text_run_if_changed(
+                        &mut self.world,
+                        self.update_status_run,
+                        &self.scratch_val,
+                    );
+                    self.world.set_text(
+                        self.update_status_node,
+                        TextInstance {
+                            run: self.update_status_run,
+                            style: TextStyle {
+                                font_size: 19.0,
+                                color: txt_col,
+                                alignment: TextAlign::Left,
+                            },
+                            paint_key: PaintKey { order: 254, layer: 0 },
+                        },
+                    );
+                    if !full_frame {
+                        self.damage.push(padded_damage(UPDATE_CARD_RECT, 4));
+                    }
+                }
+                if full_frame || self.prev.update_timing != update_timing || self.prev.updates_enabled != updates_enabled {
+                    let hint = if !updates_enabled {
+                        "Auto-check off"
+                    } else if update_timing == UpdateInstallTiming::SameStartup {
+                        "Restarts right away"
+                    } else {
+                        "Applies next launch"
+                    };
+                    set_text_run_if_changed(&mut self.world, self.update_timing_hint_run, hint);
+                    if !full_frame {
+                        self.damage.push(padded_damage(UPDATE_TIMING_HINT_RECT, 4));
+                    }
+                }
+                for (i, spec) in UPDATE_BUTTONS.iter().enumerate() {
+                    let enabled = state.is_control_enabled(spec.id);
+                    let selected = match spec.id {
+                        ControlId::UpdateAutoOn => updates_enabled,
+                        ControlId::UpdateAutoOff => !updates_enabled,
+                        ControlId::UpdateSameStartup => {
+                            enabled && update_timing == UpdateInstallTiming::SameStartup
+                        }
+                        ControlId::UpdateNextStartup => {
+                            enabled && update_timing == UpdateInstallTiming::NextStartup
+                        }
+                        _ => false,
+                    };
+                    let install_ready =
+                        spec.id == ControlId::UpdateInstallNow && enabled;
+                    let now_hov = enabled && hovered == Some(spec.id);
+                    let dirty_btn = full_frame
+                        || self.prev.updates_enabled != updates_enabled
+                        || self.prev.update_timing != update_timing
+                        || self.prev.update_status_rev != update_status_rev
+                        || (hovered == Some(spec.id)) != (self.prev.hovered == Some(spec.id));
+                    if !dirty_btn {
+                        continue;
+                    }
+                    self.world
+                        .update_node(self.update_btn_nodes[i], spatial_from_rect(spec.rect, true));
+                    let panel = if !enabled {
+                        solid_panel(
+                            SURFACE_DISABLED,
+                            10.0,
+                            260 + i as u64,
+                            Some(BORDER_DISABLED),
+                        )
+                    } else if install_ready {
+                        gradient_panel(
+                            if now_hov { SAVE_HOVER_TOP } else { SAVE_TOP },
+                            if now_hov { SAVE_HOVER_BOTTOM } else { SAVE_BOTTOM },
+                            10.0,
+                            260 + i as u64,
+                            Some([0.28, 0.90, 0.56, 0.90]),
+                        )
+                    } else if selected {
+                        gradient_panel(
+                            if now_hov { ACCENT_HOVER_TOP } else { ACCENT_TOP },
+                            if now_hov { ACCENT_HOVER_BOTTOM } else { ACCENT_BOTTOM },
+                            10.0,
+                            260 + i as u64,
+                            Some(BORDER_ACTIVE),
+                        )
+                    } else {
+                        solid_panel(
+                            if now_hov { SURFACE_HOVER } else { SURFACE_PANEL },
+                            10.0,
+                            260 + i as u64,
+                            Some(if now_hov { BORDER_ACTIVE } else { BORDER_SUBTLE }),
+                        )
+                    };
+                    self.world.set_panel(self.update_btn_nodes[i], panel);
+                    let text_rect = PixelRect {
+                        x: spec.rect.x + 8,
+                        y: spec.rect.y + 4,
+                        w: spec.rect.w - 16,
+                        h: spec.rect.h - 14,
+                    };
+                    self.world.update_node(
+                        self.update_btn_text_nodes[i],
+                        spatial_from_rect(text_rect, true),
+                    );
+                    self.world.set_text(
+                        self.update_btn_text_nodes[i],
+                        TextInstance {
+                            run: self.update_btn_runs[i],
+                            style: TextStyle {
+                                font_size: 19.0,
+                                color: if enabled { TEXT_PRIMARY } else { TEXT_DISABLED },
+                                alignment: TextAlign::Center,
+                            },
+                            paint_key: PaintKey {
+                                order: 270 + i as u64,
+                                layer: 0,
+                            },
+                        },
+                    );
+                    if !full_frame {
+                        self.damage.push(padded_damage(spec.rect, 4));
+                    }
+                }
+            }
+            _ if full_frame => {
+                let hidden = spatial_from_rect(PixelRect { x: 0, y: 0, w: 10, h: 10 }, false);
+                for n in [
+                    self.update_card_node,
+                    self.update_version_node,
+                    self.update_repo_node,
+                    self.update_dot_node,
+                    self.update_status_node,
+                    self.update_auto_label_node,
+                    self.update_timing_label_node,
+                    self.update_timing_hint_node,
+                    self.update_footnote_node,
+                ] {
+                    self.world.update_node(n, hidden);
+                }
+                for i in 0..6 {
+                    self.world.update_node(self.update_btn_nodes[i], hidden);
+                    self.world.update_node(self.update_btn_text_nodes[i], hidden);
+                }
+            }
+            _ => {}
         }
 
         // 5. Update persistent footer buttons.
@@ -2423,6 +2918,9 @@ impl DashboardRenderer {
             exit_animation,
             queued_transition,
             animation_preview_playing: anim_playing,
+            updates_enabled,
+            update_timing,
+            update_status_rev,
             preview_enabled: state.preview_enabled,
             unapplied,
             unsaved,
@@ -2558,6 +3056,20 @@ fn spatial_from_rect(rect: PixelRect, visible: bool) -> SpatialRecord {
 fn set_text_run_if_changed(world: &mut RenderWorld, run: TextRunHandle, next: &str) {
     if world.text_run_content_ref(run).map(|s| s.as_ref()) != Some(next) {
         world.set_text_run(run, Arc::from(next));
+    }
+}
+
+const fn update_status_colors(status: &UpdateStatus) -> ([f32; 4], [u8; 4]) {
+    match status {
+        UpdateStatus::UpToDate { .. } => (STATUS_SAVED_DOT, TEXT_SAVED),
+        UpdateStatus::Checking
+        | UpdateStatus::Downloading { .. }
+        | UpdateStatus::Installing { .. } => (STATUS_APPLIED_DOT, TEXT_APPLIED),
+        UpdateStatus::Available { .. }
+        | UpdateStatus::ReadyNextStartup { .. }
+        | UpdateStatus::ReadyToInstall { .. } => (STATUS_UNAPPLIED_DOT, TEXT_UNAPPLIED),
+        UpdateStatus::Error { .. } => (STATUS_ERROR_DOT, TEXT_ERROR),
+        UpdateStatus::Idle | UpdateStatus::Disabled => (BORDER_SUBTLE, TEXT_MUTED),
     }
 }
 
@@ -3004,13 +3516,19 @@ mod tests {
     #[test]
     fn tabs_toggles_and_footer_buttons_stay_within_bounds_and_render_cleanly() {
         let cfg = AppConfig::default().validated();
-        for btn in [TAB_PLACEMENT_BTN, TAB_APPEARANCE_BTN, TAB_ANIMATION_BTN]
+        for btn in [
+            TAB_PLACEMENT_BTN,
+            TAB_APPEARANCE_BTN,
+            TAB_ANIMATION_BTN,
+            TAB_UPDATES_BTN,
+        ]
             .into_iter()
             .chain(PLACEMENT_PRESETS)
             .chain(APPEARANCE_TOGGLES)
             .chain(BACKEND_BUTTONS)
             .chain(ANIM_STYLE_BUTTONS)
             .chain([ANIM_PREVIEW_BTN])
+            .chain(UPDATE_BUTTONS)
             .chain(FOOTER_BUTTONS)
         {
             assert!(btn.rect.x + btn.rect.w <= DASHBOARD_WIDTH - CARD_PAD);
@@ -3242,6 +3760,59 @@ mod tests {
         });
         assert!(s2.staged.behavior.autostart_with_steamvr);
         assert!(s2.staged.overlay.face_viewer);
+
+        // Updates tab DamageRect partial-render parity & disabled timing guard.
+        let upd_x = TAB_UPDATES_BTN.rect.x as f32 + 20.0;
+        let upd_y = TAB_UPDATES_BTN.rect.y as f32 + 20.0;
+        let _ = state.handle_event(DashboardEvent::PointerDown { x: upd_x, y: upd_y });
+        assert_parity(&mut inc, &state, &active, &saved, res, "switch to Updates tab");
+
+        // Switch timing to Next Startup while enabled -> staged mutation.
+        let next_btn = UPDATE_BUTTONS[3].rect;
+        let _ = state.handle_event(DashboardEvent::PointerDown {
+            x: next_btn.x as f32 + 20.0,
+            y: next_btn.y as f32 + 20.0,
+        });
+        assert_eq!(state.staged.updates.install_timing, UpdateInstallTiming::NextStartup);
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates Next Startup");
+
+        // Disable Auto-Update -> timing buttons become grayed out and non-selectable.
+        let off_btn = UPDATE_BUTTONS[1].rect;
+        let _ = state.handle_event(DashboardEvent::PointerDown {
+            x: off_btn.x as f32 + 20.0,
+            y: off_btn.y as f32 + 20.0,
+        });
+        assert!(!state.staged.updates.enabled);
+        assert!(!state.is_control_enabled(ControlId::UpdateSameStartup));
+        assert!(!state.is_control_enabled(ControlId::UpdateNextStartup));
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates Disabled");
+
+        let same_btn = UPDATE_BUTTONS[2].rect;
+        let _ = state.take_needs_render();
+        let act_ignored = state.handle_event(DashboardEvent::PointerDown {
+            x: same_btn.x as f32 + 20.0,
+            y: same_btn.y as f32 + 20.0,
+        });
+        assert!(!act_ignored.should_render_dashboard);
+        assert_eq!(state.staged.updates.install_timing, UpdateInstallTiming::NextStartup);
+
+        // Live status transitions (Checking -> Downloading -> ReadyNextStartup -> Error).
+        state.set_update_status(UpdateStatus::Checking);
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates Checking");
+        state.set_update_status(UpdateStatus::Downloading {
+            version: "0.4.0".to_owned(),
+            percent: 45,
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates Downloading");
+        state.set_update_status(UpdateStatus::ReadyNextStartup {
+            version: "0.4.0".to_owned(),
+        });
+        assert!(state.is_control_enabled(ControlId::UpdateInstallNow));
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates ReadyNextStartup");
+        state.set_update_status(UpdateStatus::Error {
+            message: "Signing keys not pinned".to_owned(),
+        });
+        assert_parity(&mut inc, &state, &active, &saved, res, "Updates Error");
     }
 
     #[test]

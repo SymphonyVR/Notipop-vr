@@ -122,7 +122,7 @@ impl NotificationQueue {
         }
 
         // Update in place if an active notification with the exact same OS ID arrives with new text.
-        if let Some(active) = &mut self.active
+        if let Some(active) = &self.active
             && active.notification.id == notification.id
         {
             if active.notification.title == notification.title
@@ -132,11 +132,18 @@ impl NotificationQueue {
                 self.stats.dropped_duplicate += 1;
                 return EnqueueOutcome::Dropped(DropReason::Duplicate);
             }
-            active.notification = notification;
-            active.shown_at = now;
-            active.expires_at = now + self.display_duration;
+            let id = notification.id;
+            if !self.check_and_record_burst(&notification.app_id, now) {
+                self.stats.dropped_burst += 1;
+                return EnqueueOutcome::Dropped(DropReason::BurstLimited);
+            }
+            if let Some(active) = &mut self.active {
+                active.notification = notification;
+                active.shown_at = now;
+                active.expires_at = now + self.display_duration;
+            }
             self.stats.accepted += 1;
-            return EnqueueOutcome::UpdatedActive(active.notification.id);
+            return EnqueueOutcome::UpdatedActive(id);
         }
 
         // Replace queued entry with the same OS ID if it updated before display.
@@ -303,8 +310,8 @@ impl NotificationQueue {
     }
 
     fn check_and_record_burst(&mut self, app_id: &str, now: Instant) -> bool {
-        // Fast path: probe existing key without allocating a `String`.
-        if let Some(entry) = self.burst_windows.get_mut(app_id) {
+        let key_lower = app_id.to_ascii_lowercase();
+        if let Some(entry) = self.burst_windows.get_mut(&key_lower) {
             while let Some(&front) = entry.front() {
                 if now.saturating_duration_since(front) > self.burst_window {
                     entry.pop_front();
@@ -319,7 +326,8 @@ impl NotificationQueue {
             return true;
         }
 
-        // Bound the number of tracked app keys by pruning stale entries first.
+        // Bound the number of tracked app keys by pruning stale entries first,
+        // then evicting the stalest bucket instead of an arbitrary HashMap slot.
         if self.burst_windows.len() >= MAX_BURST_TRACKED_APPS {
             let window = self.burst_window;
             self.burst_windows.retain(|_, times| {
@@ -333,7 +341,11 @@ impl NotificationQueue {
                 !times.is_empty()
             });
             if self.burst_windows.len() >= MAX_BURST_TRACKED_APPS
-                && let Some(evict_key) = self.burst_windows.keys().next().cloned()
+                && let Some(evict_key) = self
+                    .burst_windows
+                    .iter()
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .map(|(k, _)| k.clone())
             {
                 self.burst_windows.remove(&evict_key);
             }
@@ -341,7 +353,7 @@ impl NotificationQueue {
 
         let mut entry = VecDeque::with_capacity(self.burst_max_per_app as usize + 1);
         entry.push_back(now);
-        self.burst_windows.insert(app_id.to_owned(), entry);
+        self.burst_windows.insert(key_lower, entry);
         true
     }
 }

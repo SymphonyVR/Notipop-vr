@@ -6,9 +6,60 @@ pub mod wpn_listener;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::ListenerBackendMode;
-use crate::notification::{Notification, NotificationId, PermissionState};
+use crate::notification::{MAX_INFLIGHT_IMAGE_BYTES, Notification, NotificationId, PermissionState};
+
+/// Process-wide in-flight image byte reservation enforcing the 32 MiB channel cap.
+fn global_inflight_image_counter() -> &'static AtomicUsize {
+    static COUNTER: OnceLock<AtomicUsize> = OnceLock::new();
+    COUNTER.get_or_init(|| AtomicUsize::new(0))
+}
+
+#[derive(Debug)]
+struct ImageBudgetPermit {
+    counter: &'static AtomicUsize,
+    bytes: usize,
+}
+
+impl Drop for ImageBudgetPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Try to reserve `len` bytes against `counter` (bounded by `cap`).
+pub fn try_reserve_budget_bytes(counter: &AtomicUsize, len: usize, cap: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn acquire_global_image_permit(len: usize) -> Option<Arc<ImageBudgetPermit>> {
+    if len == 0 {
+        return None;
+    }
+    let counter = global_inflight_image_counter();
+    if !try_reserve_budget_bytes(counter, len, MAX_INFLIGHT_IMAGE_BYTES) {
+        return None;
+    }
+    Some(Arc::new(ImageBudgetPermit {
+        counter,
+        bytes: len,
+    }))
+}
 
 /// Alias for [`ListenerBackendMode`] used across platform listener APIs.
 pub type ListenerBackendPreference = ListenerBackendMode;
@@ -116,7 +167,7 @@ impl BackendStatus {
 }
 
 /// Encoded or owned straight-BGRA8 image payload attached to an incoming notification event.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct NotificationImage {
     /// Encoded image bytes (PNG/JPEG/BMP/ICO) when `raw_bgra_dimensions` is `None`, or tightly
     /// packed straight BGRA8 bytes (`w * h * 4`, `w, h <= MAX_DECODED_ICON_EDGE`) when
@@ -130,37 +181,78 @@ pub struct NotificationImage {
     /// Applies only to encoded images (`raw_bgra_dimensions == None`); raw BGRA8 app logos use
     /// the standard concentric rounded-rect corner mask inside `AppIcon::from_bgra8_owned`.
     pub circle_crop: bool,
+    /// Whether a custom image is an `appLogoOverride` (avatar/icon) vs a `hero`/`inline` body image
+    /// (suppressed under `PrivacyMode::HideBody`).
+    pub is_body_image: bool,
     /// `None` for encoded image blobs; `Some((width, height))` for pre-decoded straight BGRA8
     /// pixels (e.g. Win32 `IShellItemImageFactory` HBITMAP icons, zero PNG round-trip & zero swizzle).
     pub raw_bgra_dimensions: Option<(u32, u32)>,
+    /// Shared RAII reservation against `MAX_INFLIGHT_IMAGE_BYTES` (32 MiB cap). Released when the
+    /// last handle drops (whether processed, rejected on full channel, or closed on shutdown).
+    permit: Option<Arc<ImageBudgetPermit>>,
 }
+
+impl PartialEq for NotificationImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.custom_key == other.custom_key
+            && self.circle_crop == other.circle_crop
+            && self.is_body_image == other.is_body_image
+            && self.raw_bgra_dimensions == other.raw_bgra_dimensions
+    }
+}
+
+impl Eq for NotificationImage {}
 
 impl NotificationImage {
     pub fn app_logo(bytes: Vec<u8>) -> Self {
+        let permit = acquire_global_image_permit(bytes.len());
         Self {
             bytes,
             custom_key: None,
             circle_crop: false,
+            is_body_image: false,
             raw_bgra_dimensions: None,
+            permit,
         }
     }
 
     pub fn app_logo_bgra8(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        let permit = acquire_global_image_permit(bgra.len());
         Self {
             bytes: bgra,
             custom_key: None,
             circle_crop: false,
+            is_body_image: false,
             raw_bgra_dimensions: Some((width, height)),
+            permit,
         }
     }
 
     pub fn custom(key: String, bytes: Vec<u8>, circle_crop: bool) -> Self {
+        Self::custom_with_placement(key, bytes, circle_crop, true)
+    }
+
+    pub fn custom_with_placement(
+        key: String,
+        bytes: Vec<u8>,
+        circle_crop: bool,
+        is_app_logo_override: bool,
+    ) -> Self {
+        let permit = acquire_global_image_permit(bytes.len());
         Self {
             bytes,
             custom_key: Some(key),
             circle_crop,
+            is_body_image: !is_app_logo_override,
             raw_bgra_dimensions: None,
+            permit,
         }
+    }
+
+    /// Returns `true` when this image holds an in-flight budget reservation (or is empty).
+    pub fn within_inflight_budget(&self) -> bool {
+        self.bytes.is_empty() || self.permit.is_some()
     }
 }
 
@@ -191,6 +283,8 @@ pub enum PlatformEvent {
     /// Live listener backend availability or active-backend change (e.g., runtime switch from
     /// Dashboard Settings, or automatic fallback when Dev Mode / WinRT access is revoked).
     BackendStatusChanged(BackendStatus),
+    /// Progress or completion signal emitted by the background GitHub Releases auto-updater.
+    Update(crate::updater::UpdateEvent),
     /// Immediate process shutdown wakeup (e.g. from Win32 console Ctrl+C / Close handler).
     ShutdownRequested,
 }

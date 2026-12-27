@@ -523,19 +523,30 @@ impl SteamVrOverlay {
         })?;
         let manifest_path = manifest_dir.join("vr-notifications.vrmanifest");
         let exe_clean = clean_windows_path(&exe)?;
+        if exe_clean.starts_with(r"\\") {
+            return Err(VrError::OverlayError(
+                "refusing automatic SteamVR manifest registration from UNC network path".into(),
+            ));
+        }
         let exe_json = json_escape(&exe_clean);
         let contents = format!(
             "{{\n  \"source\": \"builtin\",\n  \"applications\": [\n    {{\n      \"app_key\": \"nexavr.notifications.overlay\",\n      \"launch_type\": \"binary\",\n      \"binary_path_windows\": \"{exe_json}\",\n      \"is_dashboard_overlay\": true,\n      \"strings\": {{\n        \"en_us\": {{\n          \"name\": \"Notipop-VR\",\n          \"description\": \"Notipop-VR — Lightweight OS notification forwarder powered by NexaEngine Embedded\"\n        }}\n      }}\n    }}\n  ]\n}}\n"
         );
         // Skip disk write when the manifest on disk already matches verbatim.
         if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(contents.as_str()) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = manifest_dir.join(format!(
-                "vr-notifications.vrmanifest.{}.tmp",
+                "vr-notifications.vrmanifest.{}.{seq}.tmp",
                 std::process::id()
             ));
             let write_res = (|| -> std::io::Result<()> {
                 use std::io::Write as _;
-                let mut f = std::fs::File::create(&tmp_path)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
                 f.write_all(contents.as_bytes())?;
                 f.sync_all()?;
                 drop(f);

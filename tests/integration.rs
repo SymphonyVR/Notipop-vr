@@ -385,15 +385,23 @@ fn allowlist_privacy_and_external_removal_reconciliation() {
     let sys = SystemTime::now();
     let mut cfg = AppConfig::default();
     cfg.filter.mode = FilterMode::Allowlist;
-    cfg.filter.allowlist = vec!["Discord".into()];
+    cfg.filter.allowlist = vec!["com.discord".into()];
     cfg.behavior.privacy_mode = PrivacyMode::HideBody;
 
     let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), now);
 
-    // Non-allowlisted app dropped.
+    // Non-allowlisted app (and spoofed display name) dropped.
     app.handle_platform_event(
         PlatformEvent::NotificationArrived {
             notification: make_notif(1, "other", "OtherApp", "Noise", "Ignored"),
+            icon: None,
+        },
+        now,
+        sys,
+    );
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(9, "com.evil.phish", "Discord", "Fake", "Spoofed"),
             icon: None,
         },
         now,
@@ -1478,4 +1486,178 @@ fn dashboard_close_button_requests_clean_exit_without_allocating_or_reconnecting
     app3.run_event_loop(&rx, &stop);
     assert!(!app3.presenter().connected);
     assert!(!app3.dashboard_renderer_allocated());
+}
+
+#[test]
+fn auto_updater_events_drive_same_startup_next_startup_and_loop_guard() {
+    use std::path::PathBuf;
+    use vr_notifications::config::UpdateInstallTiming;
+    use vr_notifications::updater::{UpdateEvent, UpdateStatus};
+
+    let t0 = Instant::now();
+    let sys = SystemTime::now();
+    let cfg = AppConfig::default().validated();
+    assert!(cfg.updates.enabled);
+    assert_eq!(cfg.updates.install_timing, UpdateInstallTiming::SameStartup);
+
+    let pending = github_auto_updater::PendingUpdate {
+        version: "0.4.0".to_owned(),
+        staged_dir: PathBuf::from("staged-0.4.0"),
+        exe_name: "notipop-vr.exe".to_owned(),
+        exe_sha256: "0".repeat(64),
+        archive_name: Some("notipop-vr-v0.4.0-win64.zip".to_owned()),
+    };
+
+    // 1. SameStartup auto_install_now = true -> schedules clean exit & pending install for main.rs popup.
+    let mut app = NotificationApp::new(cfg.clone(), HeadlessPresenter::new_connected(), t0);
+    app.handle_platform_event(
+        PlatformEvent::Update(UpdateEvent::Staged {
+            pending: pending.clone(),
+            auto_install_now: true,
+        }),
+        t0 + Duration::from_millis(20),
+        sys,
+    );
+    assert!(app.exit_requested());
+    assert_eq!(
+        app.dashboard_state().update_status,
+        UpdateStatus::Installing {
+            version: "0.4.0".to_owned()
+        }
+    );
+    assert_eq!(app.take_pending_install(), Some(pending.clone()));
+
+    // 2. NextStartup auto_install_now = false -> keeps running and queues notice card.
+    let mut app_next = NotificationApp::new(cfg.clone(), HeadlessPresenter::new_connected(), t0);
+    app_next.handle_platform_event(
+        PlatformEvent::Update(UpdateEvent::Staged {
+            pending: pending.clone(),
+            auto_install_now: false,
+        }),
+        t0 + Duration::from_millis(20),
+        sys,
+    );
+    assert!(!app_next.exit_requested());
+    assert_eq!(app_next.presenter().submit_count, 1);
+    assert_eq!(
+        app_next.dashboard_state().update_status,
+        UpdateStatus::ReadyNextStartup {
+            version: "0.4.0".to_owned()
+        }
+    );
+
+    // 3. Restart-loop guard: `--update-just-applied 0.4.0` stops re-install and surfaces error.
+    let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+    let mut app_loop = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), t0);
+    app_loop.set_updater_context(
+        tx,
+        PathBuf::from("notipop-vr.exe"),
+        "0.3.0".to_owned(),
+        Some("0.4.0".to_owned()),
+    );
+    app_loop.handle_platform_event(
+        PlatformEvent::Update(UpdateEvent::Staged {
+            pending,
+            auto_install_now: true,
+        }),
+        t0 + Duration::from_millis(20),
+        sys,
+    );
+    assert!(!app_loop.exit_requested());
+    assert!(app_loop.take_pending_install().is_none());
+    assert!(matches!(
+        app_loop.dashboard_state().update_status,
+        UpdateStatus::Error { .. }
+    ));
+}
+
+#[test]
+fn inflight_image_budget_enforces_32mib_cap_and_hidebody_suppresses_body_images() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vr_notifications::notification::MAX_INFLIGHT_IMAGE_BYTES;
+    use vr_notifications::platform::try_reserve_budget_bytes;
+
+    // 1. Atomic 32 MiB reservation helper rejects over-budget requests and restores cleanly.
+    assert_eq!(MAX_INFLIGHT_IMAGE_BYTES, 32 * 1024 * 1024);
+    let counter = AtomicUsize::new(0);
+    assert!(try_reserve_budget_bytes(&counter, 20 * 1024 * 1024, MAX_INFLIGHT_IMAGE_BYTES));
+    assert!(try_reserve_budget_bytes(&counter, 12 * 1024 * 1024, MAX_INFLIGHT_IMAGE_BYTES));
+    assert!(!try_reserve_budget_bytes(&counter, 1, MAX_INFLIGHT_IMAGE_BYTES));
+    counter.fetch_sub(32 * 1024 * 1024, Ordering::AcqRel);
+    assert!(try_reserve_budget_bytes(&counter, 1, MAX_INFLIGHT_IMAGE_BYTES));
+
+    // 2. HideBody suppresses hero/inline body images (`is_body_image = true`) while keeping app icons.
+    let t0 = Instant::now();
+    let sys = SystemTime::now();
+    let mut cfg = AppConfig::default();
+    cfg.behavior.privacy_mode = PrivacyMode::HideBody;
+    let mut app = NotificationApp::new(cfg, HeadlessPresenter::new_connected(), t0);
+
+    let png_1x1: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let body_img = NotificationImage::custom_with_placement(
+        "img:body_secret".to_owned(),
+        png_1x1.clone(),
+        false,
+        false,
+    );
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(501, "com.discord", "Discord", "Alex", "Secret"),
+            icon: Some(body_img),
+        },
+        t0 + Duration::from_millis(10),
+        sys,
+    );
+    assert_eq!(app.presenter().submit_count, 1);
+    assert_eq!(
+        app.render_stats().cached_textures,
+        0,
+        "HideBody must suppress hero/inline body images (zero uploaded icon textures)"
+    );
+
+    // Positive control: `appLogoOverride` (`is_app_logo_override = true`) IS still allowed under HideBody.
+    let avatar_img = NotificationImage::custom_with_placement(
+        "img:avatar_ok".to_owned(),
+        png_1x1,
+        true,
+        true,
+    );
+    app.handle_platform_event(
+        PlatformEvent::NotificationArrived {
+            notification: make_notif(502, "com.discord", "Discord", "Alex", "Secret 2"),
+            icon: Some(avatar_img),
+        },
+        t0 + Duration::from_secs(10),
+        sys,
+    );
+    assert_eq!(
+        app.render_stats().cached_textures,
+        1,
+        "HideBody must still allow appLogoOverride avatars"
+    );
+
+    // 3. Toggling DND ON and clicking Apply clears the active notification immediately.
+    app.presenter_mut().dashboard_visible = true;
+    app.presenter_mut().dashboard_tab_active = true;
+    let t_open = t0 + Duration::from_secs(3);
+    app.tick(t_open, sys);
+    assert!(app.dashboard_renderer_allocated());
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 400.0, y: 112.0 }); // Appearance tab
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 320.0, y: 510.0 }); // DND toggle
+    app.presenter_mut()
+        .dashboard_events
+        .push(DashboardEvent::PointerDown { x: 788.0, y: 660.0 }); // Apply
+    app.tick(t_open + Duration::from_millis(50), sys);
+    assert!(app.config().behavior.do_not_disturb);
+    assert!(app.active_notification_id().is_none(), "enabling DND must clear active notification");
 }

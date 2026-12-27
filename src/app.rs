@@ -15,6 +15,9 @@ use crate::ui::{
     DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState, DashboardTab,
     EmbeddedNotificationRenderer, PersistenceStatus, RenderFrameStats,
 };
+use crate::updater::{
+    UpdateEvent, UpdateStatus, spawn_download_and_install, spawn_update_check,
+};
 use crate::vr::{DashboardEvent, VrPresenter, VrRuntimeStatus};
 
 /// Cap continuous slider-drag `IVROverlay::SetOverlayRaw` uploads at ~30 Hz so drags stay
@@ -35,6 +38,13 @@ pub struct NotificationApp<P: VrPresenter> {
     presenter: P,
     scheduler: ReactiveScheduler,
     listener_cmd_tx: Option<mpsc::Sender<ListenerCommand>>,
+    event_tx: Option<mpsc::SyncSender<PlatformEvent>>,
+    current_exe: Option<PathBuf>,
+    current_version: String,
+    just_applied_version: Option<String>,
+    pending_release: Option<github_auto_updater::ReleaseInfo>,
+    pending_staged_update: Option<github_auto_updater::PendingUpdate>,
+    pending_install_after_exit: Option<github_auto_updater::PendingUpdate>,
     dashboard_state: DashboardState,
     /// Lazily allocated ONLY while the SteamVR Dashboard tab is focused (0 B when inactive).
     dashboard_renderer: Option<DashboardRenderer>,
@@ -106,6 +116,13 @@ impl<P: VrPresenter> NotificationApp<P> {
             presenter,
             scheduler,
             listener_cmd_tx: None,
+            event_tx: None,
+            current_exe: None,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            just_applied_version: None,
+            pending_release: None,
+            pending_staged_update: None,
+            pending_install_after_exit: None,
             dashboard_state,
             dashboard_renderer: None,
             dashboard_events: Vec::with_capacity(64),
@@ -157,6 +174,39 @@ impl<P: VrPresenter> NotificationApp<P> {
 
     pub fn exit_requested(&self) -> bool {
         self.exit_requested
+    }
+
+    /// Attach background updater context (`event_tx`, running executable path, and optional
+    /// `--update-just-applied` version guard against restart loops).
+    pub fn set_updater_context(
+        &mut self,
+        event_tx: mpsc::SyncSender<PlatformEvent>,
+        current_exe: PathBuf,
+        current_version: String,
+        just_applied_version: Option<String>,
+    ) {
+        self.event_tx = Some(event_tx);
+        self.current_exe = Some(current_exe);
+        self.current_version = current_version;
+        self.just_applied_version = just_applied_version;
+    }
+
+    /// Kick off the startup GitHub Releases check when `updates.enabled` is true.
+    pub fn trigger_startup_update_check(&mut self) {
+        if !self.config.updates.enabled {
+            let _ = self.dashboard_state.set_update_status(UpdateStatus::Disabled);
+            return;
+        }
+        let (Some(tx), Some(exe)) = (self.event_tx.clone(), self.current_exe.clone()) else {
+            return;
+        };
+        let timing = self.config.updates.install_timing;
+        let _ = spawn_update_check(tx, self.current_version.clone(), exe, timing, true, false);
+    }
+
+    /// Take a verified update scheduled to install immediately after clean shutdown.
+    pub fn take_pending_install(&mut self) -> Option<github_auto_updater::PendingUpdate> {
+        self.pending_install_after_exit.take()
     }
 
     fn sync_renderer_to_hmd(&mut self) {
@@ -243,10 +293,12 @@ impl<P: VrPresenter> NotificationApp<P> {
                     FilterDecision::Drop(_) => {}
                     FilterDecision::Accept(mut clean) => {
                         if let Some(img) = icon {
-                            // Under full privacy masking (`HideTitleAndBody`), suppress per-notification
-                            // custom images (e.g. sender PFPs) so avatar art cannot reveal sender identity.
+                            // Suppress sender/custom avatars under `HideTitleAndBody` and suppress
+                            // `hero`/`inline` body images under `HideBody`.
+                            let privacy = self.filter.privacy_mode();
                             let suppress_custom = img.custom_key.is_some()
-                                && self.filter.privacy_mode() == PrivacyMode::HideTitleAndBody;
+                                && (privacy == PrivacyMode::HideTitleAndBody
+                                    || (privacy == PrivacyMode::HideBody && img.is_body_image));
                             if !suppress_custom {
                                 let is_app_logo = img.custom_key.is_none();
                                 let key_ref = img
@@ -331,6 +383,9 @@ impl<P: VrPresenter> NotificationApp<P> {
                 {
                     self.dashboard_submit_pending = true;
                 }
+            }
+            PlatformEvent::Update(ev) => {
+                self.handle_update_event(ev, now);
             }
             PlatformEvent::ShutdownRequested => return true,
         }
@@ -796,6 +851,8 @@ impl<P: VrPresenter> NotificationApp<P> {
         let mut preview_visual_changed = false;
         let mut preview_toggled = false;
         let mut animation_preview_toggled = false;
+        let mut update_check_requested = false;
+        let mut update_install_requested = false;
         let mut hmd_resize_pending = false;
         let mut should_render_dashboard = false;
         let mut hidden_seen = false;
@@ -814,6 +871,8 @@ impl<P: VrPresenter> NotificationApp<P> {
             preview_visual_changed |= act.preview_visual_changed;
             preview_toggled |= act.preview_toggled;
             animation_preview_toggled |= act.animation_preview_toggled;
+            update_check_requested |= act.update_check_requested;
+            update_install_requested |= act.update_install_requested;
             hmd_resize_pending |= act.hmd_resize_pending;
             should_render_dashboard |= act.should_render_dashboard;
 
@@ -918,6 +977,46 @@ impl<P: VrPresenter> NotificationApp<P> {
             should_render_dashboard = true;
         }
 
+        if update_check_requested {
+            if let (Some(tx), Some(exe)) = (self.event_tx.clone(), self.current_exe.clone()) {
+                let _ = spawn_update_check(
+                    tx,
+                    self.current_version.clone(),
+                    exe,
+                    self.config.updates.install_timing,
+                    false,
+                    false,
+                );
+            }
+            should_render_dashboard = true;
+        }
+        if update_install_requested {
+            // Prefer `pending_release` if it is strictly newer than any stale staged update.
+            let use_release = match (&self.pending_release, &self.pending_staged_update) {
+                (Some(rel), Some(staged)) => github_auto_updater::Version::parse(&staged.version)
+                    .is_none_or(|sv| rel.version > sv),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if use_release
+                && let (Some(release), Some(tx), Some(exe)) = (
+                    self.pending_release.clone(),
+                    self.event_tx.clone(),
+                    self.current_exe.clone(),
+                )
+            {
+                let _ = spawn_download_and_install(tx, self.current_version.clone(), exe, release);
+            } else if let Some(pending) = self.pending_staged_update.clone() {
+                let version = pending.version.clone();
+                let _ = self
+                    .dashboard_state
+                    .set_update_status(UpdateStatus::Installing { version });
+                self.pending_install_after_exit = Some(pending);
+                self.exit_requested = true;
+            }
+            should_render_dashboard = true;
+        }
+
         if should_render_dashboard || self.dashboard_submit_pending {
             let is_dragging = self.dashboard_state.dragging().is_some();
             let throttled = !repaint_needed
@@ -939,6 +1038,9 @@ impl<P: VrPresenter> NotificationApp<P> {
     fn apply_staged_config(&mut self, _now: Instant) -> bool {
         let prev_autostart = self.config.behavior.autostart_with_steamvr;
         let prev_backend = self.config.behavior.listener_backend;
+        let prev_privacy = self.config.behavior.privacy_mode;
+        let prev_dnd = self.config.behavior.do_not_disturb;
+        let prev_filter = self.config.filter.clone();
         self.config = self.dashboard_state.staged.clone().validated();
         let mut autostart_ok = true;
         if self.config.behavior.autostart_with_steamvr != prev_autostart
@@ -962,9 +1064,29 @@ impl<P: VrPresenter> NotificationApp<P> {
         }
         self.filter
             .update_config(self.config.filter.clone(), &self.config.behavior);
+        // Scrub live/queued notifications immediately when privacy, DND, or filters tighten.
+        if (self.config.behavior.do_not_disturb && !prev_dnd)
+            || self.config.behavior.privacy_mode != prev_privacy
+            || self.config.filter != prev_filter
+        {
+            let ev = self.queue.clear_all();
+            self.apply_queue_event_deferred(ev);
+        }
         self.queue.update_config(&self.config.behavior);
         self.scheduler
             .update_config(&self.config.overlay, &self.config.behavior);
+        if !self.dashboard_state.update_status.is_busy() {
+            let next_status = if !self.config.updates.enabled {
+                Some(UpdateStatus::Disabled)
+            } else if matches!(self.dashboard_state.update_status, UpdateStatus::Disabled) {
+                Some(UpdateStatus::Idle)
+            } else {
+                None
+            };
+            if let Some(st) = next_status {
+                let _ = self.dashboard_state.set_update_status(st);
+            }
+        }
         reconfigure_renderer_for_overlay(
             &mut self.renderer,
             &self.presenter,
@@ -1168,6 +1290,84 @@ impl<P: VrPresenter> NotificationApp<P> {
                 self.preview_card_visible = false;
                 self.overlay_visible = false;
             }
+        }
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent, now: Instant) {
+        let dirty = match ev {
+            UpdateEvent::Checking => self.dashboard_state.set_update_status(UpdateStatus::Checking),
+            UpdateEvent::UpToDate { latest } => {
+                self.pending_release = None;
+                self.pending_staged_update = None;
+                self.dashboard_state
+                    .set_update_status(UpdateStatus::UpToDate { latest })
+            }
+            UpdateEvent::Available { release } => {
+                let version = release.version.to_string();
+                if self
+                    .pending_staged_update
+                    .as_ref()
+                    .and_then(|p| github_auto_updater::Version::parse(&p.version))
+                    .is_some_and(|sv| release.version > sv)
+                {
+                    self.pending_staged_update = None;
+                }
+                self.pending_release = Some(*release);
+                self.dashboard_state
+                    .set_update_status(UpdateStatus::Available { version })
+            }
+            UpdateEvent::DownloadProgress { version, percent } => self
+                .dashboard_state
+                .set_update_status(UpdateStatus::Downloading { version, percent }),
+            UpdateEvent::Staged {
+                pending,
+                auto_install_now,
+            } => {
+                let version = pending.version.clone();
+                self.pending_release = None;
+                let skip_loop = self.just_applied_version.as_deref() == Some(version.as_str());
+                if skip_loop {
+                    // Do not trust CLI flag to erase `pending.state`; simply block re-install this run.
+                    self.pending_staged_update = None;
+                    self.dashboard_state.set_update_status(UpdateStatus::Error {
+                        message: format!("Version mismatch after updating to v{version}"),
+                    })
+                } else if auto_install_now {
+                    // Exit cleanly immediately; `main.rs` shows the 2.5s topmost popup before
+                    // launching the verified detached swap helper.
+                    self.pending_install_after_exit = Some(pending);
+                    self.exit_requested = true;
+                    self.dashboard_state
+                        .set_update_status(UpdateStatus::Installing { version })
+                } else {
+                    self.pending_staged_update = Some(pending);
+                    let notice = Notification {
+                        id: NotificationId(u64::MAX - 1),
+                        app_id: "nexavr.notipop.updater".into(),
+                        app_name: "Notipop-VR".into(),
+                        title: format!("Update v{version} Ready"),
+                        body: "Verified update will install automatically on next startup.".into(),
+                        created_at: SystemTime::now(),
+                        icon_key: None,
+                    };
+                    if let EnqueueOutcome::Activated(_) | EnqueueOutcome::UpdatedActive(_) =
+                        self.queue.enqueue(notice, now)
+                    {
+                        self.next_show_from_queue = false;
+                        self.overlay_dirty = true;
+                    }
+                    self.dashboard_state
+                        .set_update_status(UpdateStatus::ReadyNextStartup { version })
+                }
+            }
+            UpdateEvent::Error { message } => {
+                eprintln!("warning: auto-update check failed: {message}");
+                self.dashboard_state
+                    .set_update_status(UpdateStatus::Error { message })
+            }
+        };
+        if dirty && self.dashboard_state.active && self.dashboard_state.tab == DashboardTab::Updates {
+            self.dashboard_submit_pending = true;
         }
     }
 
