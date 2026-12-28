@@ -1,8 +1,60 @@
-# Notipop-VR (`notipop-vr`)
+<div align="center">
+
+<img src="docs/assets/gui-cards/steamvr-taskbar-icon.png" alt="Notipop-VR Icon" width="88" />
+
+# Notipop-VR
+
+**Lightweight, zero-idle Windows notifications in SteamVR — powered by NexaEngine Embedded**
+
+[![Download Latest Release](https://img.shields.io/github/v/release/SymphonyVR/Notipop-vr?label=Download%20for%20Windows&logo=windows&style=for-the-badge&color=2563eb)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows%2010%2F11%20x64-SteamVR-0ea5e9?style=for-the-badge)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-22c55e?style=for-the-badge)](LICENSE-MIT)
+
+### 👉 [Download Latest Release (`notipop-vr-v*-win64.zip`)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
+
+*Portable unzip-and-run build — no Developer Mode, no admin rights, no installer required.*
+
+</div>
+
+---
+
+## Trailer
+
+https://github.com/user-attachments/assets/bb0a4c44-3ecd-4028-9ed9-fe5613d7ce5e
+
+---
+
+## Download & Run (Windows)
+
+1. Open the [**Latest Release**](https://github.com/SymphonyVR/Notipop-vr/releases/latest) page and download **`notipop-vr-vX.Y.Z-win64.zip`** under **Assets**.
+2. Extract the zip to any folder (for example, `C:\Tools\Notipop-VR\`).
+3. Double-click **`notipop-vr.exe`**.
+   - Notipop-VR connects to **SteamVR** automatically (and registers SteamVR auto-start by default).
+   - Click the **Notipop-VR** icon on the SteamVR Dashboard taskbar to tune placement, animations, appearance, privacy, and auto-updates in real time.
+
+> **Windows SmartScreen / Antivirus Note:** Notipop-VR is a free, open-source, currently unsigned Windows binary while Authenticode code signing is being set up. Every official release includes `SHA256SUMS.txt` plus offline Ed25519 + NIST FIPS 205 (`SLH-DSA-SHA2-128s`) signatures and a VirusTotal scan link on the release page.
+
+---
+
+## Preview
+
+<div align="center">
+  <img src="docs/assets/gui-cards/notification-discord.png" alt="Discord notification overlay card in VR" width="520" />
+</div>
+
+<br />
+
+| Placement & Live 3D Preview | Animation & Queue Timing | Built-in Signed Auto-Updates |
+| :---: | :---: | :---: |
+| <img src="docs/assets/gui-cards/dashboard-placement-saved.png" alt="Placement tab" width="280" /> | <img src="docs/assets/gui-cards/dashboard-animation-default.png" alt="Animation tab" width="280" /> | <img src="docs/assets/gui-cards/dashboard-updates-default.png" alt="Updates tab" width="280" /> |
+
+---
+
+## Overview
 
 A lightweight, standalone, event-driven VR notification forwarder that renders operating-system notifications into SteamVR overlays using **NexaEngine Embedded** (`nexa-render-core` + `nexa-render-cpu`) — with **zero** gameplay ECS, Scene System, window loop, or dedicated GPU device.
 
-Notifications appear smoothly in your field of view, stay readable without distracting from your VR game, fade via SteamVR compositor alpha, and disappear automatically without dismissing the original Windows notification.
+Notifications appear smoothly in your field of view, stay readable without distracting from your VR game, fade/pop smoothly via SteamVR compositor alpha and scale, and disappear automatically without dismissing the original Windows notification.
 
 ---
 
@@ -14,11 +66,12 @@ Notifications appear smoothly in your field of view, stay readable without distr
 - **Event-driven, zero-idle overhead:** Uses OS event callbacks (WinRT `NotificationChanged` or overlapped `ReadDirectoryChangesW` kernel waits) instead of polling. Performs **0 renders** and **0 texture uploads** while idle or displaying a static card; SteamVR handles head-tracking and fade opacity (`SetOverlayAlpha`).
 - **CPU-only NexaEngine Embedded rendering:** Rasterizes offscreen rounded-card RGBA8 overlays without creating a DX11/Vulkan/WGPU device, keeping in-process VRAM at **0 B** and private RAM around **15.9 MiB** idle (`24.75 MiB` while the SteamVR Dashboard settings tab is open, `24.95 MiB` peak commit).
 - **VR-accessible typography & optics:**
-  - `3.2:1` card layout (`0.41 m` wide at `0.85 m`, `-5°` pitch, `0.15` curvature) with `~1.45°` title and `~1.13°` body angular height (above the `≥1.0°` comfortable VR legibility threshold) and WCAG AAA (`>13:1`) dark-slate contrast.
-  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `~640×200` / `0.49 MiB` at default `0.85 m` placement on Pico Neo 3 Pro, or `648×204` / `0.50 MiB` in the `render_benchmark` HMD-matched reference profile), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
+  - `3.2:1` card layout (`0.43 m` wide at `[0.0, -0.28, -0.85]`, `-18°` resting-gaze pitch, `0.15` curvature) with `~1.45°` title and `~1.13°` body angular height (above the `≥1.0°` comfortable VR legibility threshold) and WCAG AAA (`>13:1`) dark-slate contrast.
+  - **HMD PPD auto-matching:** Queries `IVRSystem` once on connect to size the offscreen buffer to `1.20×` the headset's angular pixel density (e.g., `~640×200` / `0.49 MiB` at default placement on Pico Neo 3 Pro, or `648×204` / `0.50 MiB` in the `render_benchmark` HMD-matched reference profile), avoiding heavy un-mipmapped bilinear blur while halving upload bandwidth.
   - **AVX2 `fearless_simd` CPU CAS sharpening:** Zero-allocation, branchless, edge-clamped 5-tap Q5 sharpening (`155.7 µs` at `648×204`, `6.48×` faster than scalar) with strict `[min, max]` neighbor clamping for zero ringing halos.
 - **Per-notification custom images & crisp rounded frames:** Two-tier icon pipeline reads per-notification custom images (e.g., Discord sender avatars / PFPs, hero/inline images) from Windows' local `wpndatabase.db` read-only via `System32\winsqlite3.dll`, falling back to cached WinRT app logos, and applies smooth anti-aliased concentric rounded corners (or circular crops when `hint-crop="circle"` is set) so full-bleed square images fit cleanly inside the rounded icon frame.
-- **Standable-style SteamVR Dashboard Settings tab:** Click the **Notipop-VR** icon on the SteamVR taskbar to adjust position (`X`/`Y`/distance), `Pitch`/`Yaw`, `Face Eyes` auto-orientation, physical width, text scale, opacity, curvature, CAS sharpness, display duration, anchor presets (`Top`, `Center`, `Bottom`, `Bottom-Left`, `Bottom-Right`), `Auto PPD`, `DND`, `Privacy`, `Autostart`, and live **Listener Backend** (`Auto` / `WinRT` / `WpnDB`, synced in real time with fallback availability so unavailable backends appear grayed-out and non-selectable) against a live 3D Preview Card — with explicit `Apply` / `Save` / `Revert` / `Defaults` controls and lazy renderer teardown (`0 B` dashboard buffers when closed).
+- **Standable-style SteamVR Dashboard Settings tab:** Click the **Notipop-VR** icon on the SteamVR taskbar to adjust position (`X`/`Y`/distance), `Pitch`/`Yaw`, `Face Eyes` auto-orientation, physical width, text scale, opacity, curvature, CAS sharpness, entry/exit/queued animations (`Fade` / `Pop`), animation timing, display duration, anchor presets (`Top`, `Center`, `Bottom`, `Bottom-Left`, `Bottom-Right`), `Auto PPD`, `DND`, `Privacy`, `Autostart`, **Updates**, and live **Listener Backend** (`Auto` / `WinRT` / `WpnDB`) against a live 3D Preview Card — with explicit `Apply` / `Save` / `Revert` / `Defaults` controls and lazy renderer teardown (`0 B` dashboard buffers when closed).
+- **Cryptographically verified GitHub auto-updater:** Checks GitHub Releases automatically (toggleable in the **Updates** tab; supports immediate same-startup or next-startup install) and verifies every release with **SHA-256 + Ed25519 + post-quantum NIST FIPS 205 (`SLH-DSA-SHA2-128s`)** signatures and strict anti-downgrade / zip-safety checks before updating in place.
 - **Single-instance daemon guard & clean unregistration:** Prevents duplicate daemon collisions via a Windows named mutex, and cleanly removes optional sparse Package Identity with `--unregister-identity`.
 - **Bounded, privacy-first notification core:**
   - Per-application allowlists/blocklists, deduplication, burst protection, bounded queue (`16` pending), bounded LRU icon cache (`64` icons), Do-Not-Disturb, and privacy masking (`Off`, `HideBody`, `HideTitleAndBody`).
@@ -27,16 +80,16 @@ Notifications appear smoothly in your field of view, stay readable without distr
 
 ---
 
-## Prerequisites
+## Building from Source
+
+### Prerequisites
 
 - **OS:** Windows 10/11 (x64) — works out of the box with **no Developer Mode required** (automatically uses WinRT `UserNotificationListener` when Developer Mode / Package Identity is available, and falls back to the portable `wpndatabase.db` watcher otherwise).
 - **VR Runtime:** SteamVR (OpenVR).
 - **Toolchain (building from source only):** Rust `1.98.1` (edition `2024`), MSVC C++ build tools, and CMake (for `openvr_sys`).
 - **Engine dependency (vendored temporarily):** Minimal **NexaEngine Embedded** crates (`nexa-render-core`, `nexa-render-cpu`, `nexa-font`, plus the OFL-1.1 `NotoSansJP-VariableFont_wght.ttf` font) are vendored under [vendor/nexa-engine/](vendor/nexa-engine/README.md) so this repository builds completely standalone until NexaEngine is published publicly.
 
----
-
-## Quick Start
+### Build & Run Commands
 
 ```powershell
 # Build release binary
@@ -97,8 +150,9 @@ Generate a starter configuration file with:
 
 Key sections in `AppConfig` ([src/config.rs](src/config.rs)):
 
-- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.41`), `position_meters` (`[0.0, -0.08, -0.85]`), `face_viewer` (`true`), `pitch_deg` (`-5.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`false`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `entry_animation` (`Fade`), `exit_animation` (`Pop`), `queued_transition` (`Fade`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
+- **`overlay`:** `width_px` (`1024`), `height_px` (`320`), `physical_width_meters` (`0.43`), `position_meters` (`[0.0, -0.28, -0.85]`), `face_viewer` (`true`), `pitch_deg` (`-18.0`), `yaw_deg` (`0.0`), `curvature` (`0.15`), `opacity` (`0.96`), `corner_radius_px` (`26.0`), `premultiplied_alpha` (`true`), `auto_match_hmd_ppd` (`true`), `ppd_oversample` (`1.20`), `sharpen_strength` (`0.35`), `text_scale` (`1.0`), `entry_animation` (`Fade`), `exit_animation` (`Pop`), `queued_transition` (`Fade`), `fade_in_ms` (`120`), `fade_out_ms` (`240`).
 - **`behavior`:** `display_duration_ms` (`5000`), `max_visible` (`1`), `max_pending` (`16`), `max_cached_icons` (`64`), `max_body_bytes` (`4096`), `max_title_bytes` (`256`), `dedup_window_ms` (`3000`), `burst_window_ms` (`10000`), `burst_max_per_app` (`5`), `do_not_disturb` (`false`), `privacy_mode` (`Off` | `HideBody` | `HideTitleAndBody`), `autostart_with_steamvr` (`true`), `listener_backend` (`Auto` | `WinRt` | `WpnDb`), `steamvr_health_check_ms` (`2000`).
+- **`updates`:** `enabled` (`true`), `install_timing` (`SameStartup` | `NextStartup`).
 - **`filter`:** Case-insensitive per-application allowlist and blocklist rules.
 
 ---
