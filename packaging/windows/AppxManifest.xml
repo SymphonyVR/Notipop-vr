@@ -10,7 +10,7 @@
   <Identity
       Name="NexaVR.Notifications"
       Publisher="CN=NexaVRDev"
-      Version="0.4.1.0"
+      Version="0.4.2.0"
       ProcessorArchitecture="x64" />
 
   <Properties>

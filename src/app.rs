@@ -1333,8 +1333,8 @@ impl<P: VrPresenter> NotificationApp<P> {
                         message: format!("Version mismatch after updating to v{version}"),
                     })
                 } else if auto_install_now {
-                    // Exit cleanly immediately; `main.rs` shows the 2.5s topmost popup before
-                    // launching the verified detached swap helper.
+                    // Exit cleanly immediately; `main.rs` shows the 2.5s topmost popup and
+                    // applies the verified update in-place via NTFS rename.
                     self.pending_install_after_exit = Some(pending);
                     self.exit_requested = true;
                     self.dashboard_state

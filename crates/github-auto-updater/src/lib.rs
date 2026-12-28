@@ -1,4 +1,4 @@
-//! Reusable, zero-dependency GitHub Releases auto-updater crate.
+//! Reusable GitHub Releases auto-updater crate (only dependency: `miniz_oxide` for pure-Rust DEFLATE).
 //!
 //! Features:
 //! - Checks GitHub Releases API (`GET /repos/<owner>/<repo>/releases/latest`) over TLS 1.2+
@@ -6,9 +6,9 @@
 //! - Verifies downloaded `.zip` release archives (and extracted executables when listed)
 //!   against `SHA256SUMS.txt` or GitHub's `asset.digest` using pure-Rust FIPS 180-4 SHA-256.
 //! - Validates ZIP Central Directory entries against zip-slip, symlinks, encryption, duplicates,
-//!   and decompression bombs before extracting with `%SystemRoot%\System32\tar.exe`.
-//! - Atomically replaces the running Windows executable via a detached self-helper copy
-//!   (`--apply-update`), preserving user `*.ron` config files and rolling back on error.
+//!   CRC mismatches, and decompression bombs, then extracts purely in-process via `miniz_oxide`.
+//! - Atomically replaces the running Windows executable in-process using NTFS rename-in-place
+//!   (`exe -> .old`, `.new -> exe`), preserving user `*.ron` config files and rolling back on error.
 
 pub mod apply;
 pub mod ed25519;
@@ -25,12 +25,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use apply::{
-    ApplyAuthPolicy, PendingUpdate, UPDATE_DIR_NAME, apply_staged_directory,
-    check_pending_update, check_pending_update_verified, cleanup_old_backups,
-    clear_pending_state, maybe_run_apply_helper_from_env,
-    maybe_run_apply_helper_from_env_verified, read_pending_state, read_pending_state_verified,
-    show_update_popup, spawn_update_helper, verify_pending_manifest, write_pending_proof_files,
-    write_pending_state,
+    ApplyAuthPolicy, PendingUpdate, UPDATE_DIR_NAME, apply_pending_update_in_place,
+    apply_staged_directory, check_pending_update, check_pending_update_verified,
+    cleanup_old_backups, clear_pending_state, read_pending_state, read_pending_state_verified,
+    show_update_popup, verify_pending_manifest, write_pending_proof_files, write_pending_state,
 };
 pub use ed25519::{parse_pubkey_hex, parse_signature_bytes, verify_ed25519};
 pub use http::DEFAULT_ALLOWED_HOSTS;
@@ -470,8 +468,8 @@ where
         return Err(err);
     }
 
-    // Retain the verified release archive as `pending.zip` when signatures are required so the
-    // detached `--apply-update` helper re-hashes and fresh-extracts it inside the apply boundary
+    // Retain the verified release archive as `pending.zip` when signatures are required so
+    // apply-time replacement re-hashes and fresh-extracts it inside the apply boundary
     // (prevents sibling-DLL sideloading into `staged_dir`).
     let pending_zip_path = update_dir.join(apply::PENDING_ARCHIVE_FILE_NAME);
     let keep_archive = require_any_sig
@@ -534,7 +532,7 @@ where
     }
 
     // Persist verified manifest + detached signatures BEFORE committing `pending.state` so
-    // startup and the detached `--apply-update` helper re-verify them from scratch.
+    // startup and apply-time replacement re-verify them from scratch.
     if let Err(err) = apply::write_pending_proof_files(
         &update_dir,
         sums_bytes.as_deref(),

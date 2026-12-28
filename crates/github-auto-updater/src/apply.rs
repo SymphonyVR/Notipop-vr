@@ -1,27 +1,26 @@
-//! Staged update state persistence, safe Windows atomic replacement helper, old-backup cleanup,
-//! and native timed Windows popup notification.
+//! Staged update state persistence, safe Windows NTFS rename-in-place replacement, old-backup
+//! cleanup, and native timed Windows popup notification.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::version::Version;
 
-pub const UPDATE_DIR_NAME: &str = ".notipop-update";
+pub const UPDATE_DIR_NAME: &str = "pending-update";
 const PENDING_FILE_NAME: &str = "pending.state";
 pub const PENDING_SUMS_FILE_NAME: &str = "pending.sums";
 pub const PENDING_SIG_FILE_NAME: &str = "pending.sig";
 pub const PENDING_SLHDSA_FILE_NAME: &str = "pending.slhdsa";
 pub const PENDING_ARCHIVE_FILE_NAME: &str = "pending.zip";
-const HELPER_EXE_NAME: &str = "updater-helper.exe";
 const MAX_PENDING_STATE_BYTES: usize = 16 * 1024;
 const MAX_PROOF_SUMS_BYTES: usize = 256 * 1024;
 const MAX_PROOF_SIG_BYTES: usize = 4 * 1024;
 const MAX_PROOF_PQ_SIG_BYTES: usize = 16 * 1024;
 const MAX_PENDING_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Cryptographic policy enforced when verifying a persisted pending update at startup or inside
-/// the detached `--apply-update` helper process (defense against local staging tampering).
+/// Cryptographic policy enforced when verifying a persisted pending update at startup and
+/// immediately before in-place replacement (defense against local staging tampering).
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyAuthPolicy<'a> {
     pub ed25519_pubkey: Option<&'a [u8; 32]>,
@@ -36,8 +35,7 @@ pub struct ApplyAuthPolicy<'a> {
     /// `"{asset_prefix}{pending.version}{asset_suffix}"` (prevents signed manifest replay).
     pub asset_prefix: Option<&'a str>,
     pub asset_suffix: Option<&'a str>,
-    /// When set, enforce strict anti-downgrade (`pending.version > current_version`) even when
-    /// the detached `--apply-update` helper is invoked directly.
+    /// When set, enforce strict anti-downgrade (`pending.version > current_version`) at apply time.
     pub current_version: Option<&'a str>,
 }
 
@@ -48,8 +46,8 @@ pub struct PendingUpdate {
     pub version: String,
     pub staged_dir: PathBuf,
     pub exe_name: String,
-    /// Expected lowercase SHA-256 hex digest of `staged_dir/exe_name` re-checked inside the
-    /// detached apply helper immediately before replacing the live binary (TOCTOU defense).
+    /// Expected lowercase SHA-256 hex digest of `staged_dir/exe_name` re-checked immediately
+    /// before replacing the live binary (TOCTOU defense).
     pub exe_sha256: String,
     /// Release archive filename used to bind `pending.sums` (`<archive_stem>/<exe_name>`)
     /// and verify anti-replay version binding at apply time.
@@ -183,7 +181,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Atomically persist the signed manifest and detached signature files alongside `pending.state`
-/// so startup and `--apply-update` can re-verify them from scratch against pinned public keys.
+/// so startup and apply-time replacement can re-verify them from scratch against pinned public keys.
 pub fn write_pending_proof_files(
     update_dir: &Path,
     sums: Option<&[u8]>,
@@ -496,7 +494,7 @@ pub fn check_pending_update_verified(
     Some(pending)
 }
 
-/// Remove leftover `.old`/`.new` files (recursively) and the temporary updater helper binary.
+/// Remove leftover `.old`/`.new` files (recursively) and stray staged zip archives.
 pub fn cleanup_old_backups(current_exe: &Path) {
     let Some(exe_dir) = current_exe.parent() else {
         return;
@@ -524,14 +522,21 @@ pub fn cleanup_old_backups(current_exe: &Path) {
             }
         }
     }
-    let _ = fs::remove_file(update_dir.join(HELPER_EXE_NAME));
-    if let Ok(entries) = fs::read_dir(&update_dir) {
+    if !is_reparse_point(&update_dir)
+        && let Ok(entries) = fs::read_dir(&update_dir)
+    {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("zip")
-                && path.file_name().and_then(|n| n.to_str()) != Some(PENDING_ARCHIVE_FILE_NAME)
+            if is_reparse_point(&path) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && !name.eq_ignore_ascii_case(PENDING_ARCHIVE_FILE_NAME)
             {
                 let _ = fs::remove_file(&path);
+            } else if name.starts_with("apply-fresh-") && path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
             }
         }
     }
@@ -604,232 +609,82 @@ pub(crate) fn is_reparse_point(_path: &Path) -> bool {
     false
 }
 
-/// Extract a validated ZIP archive into `dest_dir` using `%SystemRoot%\System32\tar.exe`.
-#[cfg(target_os = "windows")]
+/// Extract a validated ZIP archive purely in-process using Rust (`miniz_oxide` DEFLATE +
+/// IEEE CRC-32 verification). Spawns zero external subprocesses.
 pub fn extract_zip_secure(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let _entries = crate::zip_guard::validate_zip_archive(zip_path)?;
-    if is_reparse_point(dest_dir) {
-        return Err(format!("staging directory cannot be a reparse point: {}", dest_dir.display()));
+    if let Err(err) = crate::zip_guard::extract_zip_pure_rust(zip_path, dest_dir) {
+        let _ = fs::remove_dir_all(dest_dir);
+        return Err(err);
     }
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)
-            .map_err(|e| format!("failed clearing staging dir: {e}"))?;
+    if let Err(err) = verify_no_reparse_points(dest_dir) {
+        let _ = fs::remove_dir_all(dest_dir);
+        return Err(err);
     }
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("failed creating staging dir: {e}"))?;
-
-    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let tar_exe = PathBuf::from(sys_root).join("System32").join("tar.exe");
-    if !tar_exe.is_file() {
-        return Err("Windows built-in tar.exe was not found in System32".to_owned());
-    }
-    let output = Command::new(tar_exe)
-        .arg("-xf")
-        .arg(zip_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed running tar.exe: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("tar.exe extraction failed: {}", stderr.trim()));
-    }
-    verify_no_reparse_points(dest_dir)?;
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn extract_zip_secure(_zip_path: &Path, _dest_dir: &Path) -> Result<(), String> {
-    Err("ZIP extraction is currently implemented for Windows only".to_owned())
-}
-
-/// Spawn a detached copy of `current_exe` in `--apply-update` mode so the running executable
-/// can exit, release its Windows file lock, be replaced atomically, and relaunch cleanly.
-pub fn spawn_update_helper(
+/// Apply a verified pending update directly in-process using Windows NTFS rename-in-place
+/// (`exe -> exe.old`, `exe.new -> exe`), optionally relaunching the updated executable normally.
+/// Spawns zero helper copies, zero detached processes, and zero `OpenProcess`/`WaitForSingleObject`.
+pub fn apply_pending_update_in_place(
     current_exe: &Path,
     pending: &PendingUpdate,
+    auth: Option<&ApplyAuthPolicy<'_>>,
     relaunch: bool,
 ) -> Result<(), String> {
+    apply_pending_update_in_place_with_hook(current_exe, pending, auth, relaunch, || {})
+}
+
+/// Same as [`apply_pending_update_in_place`], invoking `before_relaunch` strictly after the
+/// extraction, verification, NTFS swap, and state cleanup complete and immediately before
+/// spawning the relaunched process (allows callers to hold a single-instance mutex through the
+/// entire swap window).
+pub fn apply_pending_update_in_place_with_hook<F>(
+    current_exe: &Path,
+    pending: &PendingUpdate,
+    auth: Option<&ApplyAuthPolicy<'_>>,
+    relaunch: bool,
+    before_relaunch: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
     let target_dir = current_exe
         .parent()
         .ok_or_else(|| "current executable has no parent directory".to_owned())?;
     ensure_dir_writable(target_dir)?;
 
     let update_dir = target_dir.join(UPDATE_DIR_NAME);
-    fs::create_dir_all(&update_dir)
-        .map_err(|e| format!("failed creating update dir: {e}"))?;
-    if is_reparse_point(&update_dir) {
-        return Err("update directory cannot be a reparse point".to_owned());
-    }
-    let helper_exe = update_dir.join(HELPER_EXE_NAME);
-    if is_reparse_point(&helper_exe) {
-        return Err("updater helper path cannot be a reparse point".to_owned());
-    }
-    fs::copy(current_exe, &helper_exe)
-        .map_err(|e| format!("failed copying updater helper: {e}"))?;
+    let version = &pending.version;
+    let exe_name = &pending.exe_name;
+    let exe_sha256 = pending.exe_sha256.to_ascii_lowercase();
 
-    let mut cmd = Command::new(&helper_exe);
-    cmd.arg("--apply-update")
-        .arg("--pid")
-        .arg(std::process::id().to_string())
-        .arg("--target-dir")
-        .arg(target_dir)
-        .arg("--staged-dir")
-        .arg(&pending.staged_dir)
-        .arg("--exe-name")
-        .arg(&pending.exe_name)
-        .arg("--exe-sha256")
-        .arg(&pending.exe_sha256)
-        .arg("--version")
-        .arg(&pending.version);
-    if let Some(ref archive_name) = pending.archive_name {
-        cmd.arg("--archive-name").arg(archive_name);
-    }
-    if relaunch {
-        cmd.arg("--relaunch");
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-    }
-
-    cmd.spawn()
-        .map_err(|e| format!("failed spawning updater helper: {e}"))?;
-    Ok(())
-}
-
-/// If the process was launched with `--apply-update`, execute the atomic swap and exit.
-/// Returns `Ok(None)` when invoked normally (zero overhead).
-pub fn maybe_run_apply_helper_from_env() -> Result<Option<i32>, String> {
-    maybe_run_apply_helper_from_env_verified(None)
-}
-
-/// Same as [`maybe_run_apply_helper_from_env`], additionally enforcing `auth` (hybrid Ed25519 +
-/// `SLH-DSA-SHA2-128s` signature re-verification over the persisted `SHA256SUMS.txt` manifest)
-/// inside the detached apply helper before replacing the live binary.
-pub fn maybe_run_apply_helper_from_env_verified(
-    auth: Option<&ApplyAuthPolicy<'_>>,
-) -> Result<Option<i32>, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("--apply-update") {
-        return Ok(None);
-    }
-
-    let mut pid: Option<u32> = None;
-    let mut target_dir: Option<PathBuf> = None;
-    let mut staged_dir: Option<PathBuf> = None;
-    let mut exe_name: Option<String> = None;
-    let mut exe_sha256: Option<String> = None;
-    let mut version: Option<String> = None;
-    let mut archive_name: Option<String> = None;
-    let mut relaunch = false;
-
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--pid" => {
-                i += 1;
-                pid = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing --pid value".to_owned())?
-                        .parse::<u32>()
-                        .map_err(|_| "invalid --pid".to_owned())?,
-                );
-            }
-            "--target-dir" => {
-                i += 1;
-                target_dir = Some(PathBuf::from(
-                    args.get(i).ok_or_else(|| "missing --target-dir".to_owned())?,
-                ));
-            }
-            "--staged-dir" => {
-                i += 1;
-                staged_dir = Some(PathBuf::from(
-                    args.get(i).ok_or_else(|| "missing --staged-dir".to_owned())?,
-                ));
-            }
-            "--exe-name" => {
-                i += 1;
-                exe_name = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing --exe-name".to_owned())?
-                        .clone(),
-                );
-            }
-            "--exe-sha256" => {
-                i += 1;
-                exe_sha256 = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing --exe-sha256".to_owned())?
-                        .to_ascii_lowercase(),
-                );
-            }
-            "--version" => {
-                i += 1;
-                version = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing --version".to_owned())?
-                        .clone(),
-                );
-            }
-            "--archive-name" => {
-                i += 1;
-                archive_name = Some(
-                    args.get(i)
-                        .ok_or_else(|| "missing --archive-name".to_owned())?
-                        .clone(),
-                );
-            }
-            "--relaunch" => relaunch = true,
-            other => return Err(format!("unexpected helper argument `{other}`")),
-        }
-        i += 1;
-    }
-
-    let target_dir = target_dir.ok_or_else(|| "missing --target-dir".to_owned())?;
-    let staged_dir = staged_dir.ok_or_else(|| "missing --staged-dir".to_owned())?;
-    let exe_name = exe_name.ok_or_else(|| "missing --exe-name".to_owned())?;
-    let exe_sha256 = exe_sha256.ok_or_else(|| "missing --exe-sha256".to_owned())?;
-    let version = version.ok_or_else(|| "missing --version".to_owned())?;
-
-    let update_dir = target_dir.join(UPDATE_DIR_NAME);
     let apply_result = (|| -> Result<(PathBuf, PathBuf), String> {
-        validate_plain_filename(&exe_name)?;
-        validate_version_str(&version)?;
+        validate_plain_filename(exe_name)?;
+        validate_version_str(version)?;
         if !crate::sha256::hashes_match(&exe_sha256, &exe_sha256) {
-            return Err("invalid --exe-sha256 digest".to_owned());
+            return Err("invalid exe_sha256 digest".to_owned());
         }
-        if is_reparse_point(&target_dir) {
+        if is_reparse_point(target_dir) {
             return Err("target directory cannot be a reparse point".to_owned());
         }
-        if let Some(parent_pid) = pid {
-            wait_for_pid_exit(parent_pid, 30_000)?;
+        if is_reparse_point(&update_dir) {
+            return Err("update directory cannot be a reparse point".to_owned());
         }
 
         let canon_update = fs::canonicalize(&update_dir)
             .map_err(|e| format!("failed resolving update dir: {e}"))?;
-        let canon_staged = verify_staged_containment(&update_dir, &staged_dir)?;
+        let canon_staged = verify_staged_containment(&update_dir, &pending.staged_dir)?;
         let mut fresh_extract_dir: Option<PathBuf> = None;
         let apply_source_dir = if let Some(policy) = auth {
-            let pending = PendingUpdate {
+            let normalized_pending = PendingUpdate {
                 version: version.clone(),
                 staged_dir: canon_staged.clone(),
                 exe_name: exe_name.clone(),
                 exe_sha256: exe_sha256.clone(),
-                archive_name: archive_name.clone(),
+                archive_name: pending.archive_name.clone(),
             };
-            verify_pending_manifest(&canon_update, &pending, policy)?;
+            verify_pending_manifest(&canon_update, &normalized_pending, policy)?;
 
             // When signatures are enforced, never copy arbitrary pre-extracted sibling files from
             // `staged_dir` (blocks DLL sideloading). Extract the freshly re-hashed `pending.zip`
@@ -841,16 +696,11 @@ pub fn maybe_run_apply_helper_from_env_verified(
             {
                 let archive_path = canon_update.join(PENDING_ARCHIVE_FILE_NAME);
                 let fresh_dir = canon_update.join(format!("apply-fresh-{}", std::process::id()));
-                if let Err(err) = extract_zip_secure(&archive_path, &fresh_dir) {
-                    let _ = fs::remove_dir_all(&fresh_dir);
-                    return Err(err);
-                }
+                extract_zip_secure(&archive_path, &fresh_dir)?;
                 fresh_extract_dir = Some(fresh_dir.clone());
-                let Some(root) = crate::resolve_staged_root(&fresh_dir, &exe_name) else {
+                let Some(root) = crate::resolve_staged_root(&fresh_dir, exe_name) else {
                     let _ = fs::remove_dir_all(&fresh_dir);
-                    return Err(format!(
-                        "verified archive does not contain `{exe_name}`"
-                    ));
+                    return Err(format!("verified archive does not contain `{exe_name}`"));
                 };
                 root
             } else {
@@ -860,7 +710,7 @@ pub fn maybe_run_apply_helper_from_env_verified(
             canon_staged.clone()
         };
 
-        let apply_exe = apply_source_dir.join(&exe_name);
+        let apply_exe = apply_source_dir.join(exe_name);
         if is_reparse_point(&apply_exe) {
             if let Some(ref fresh_dir) = fresh_extract_dir {
                 let _ = fs::remove_dir_all(fresh_dir);
@@ -881,8 +731,8 @@ pub fn maybe_run_apply_helper_from_env_verified(
         }
 
         // Re-verify the installed executable on disk inside the rollback boundary before clearing state.
-        let installed_exe = target_dir.join(&exe_name);
-        let swap_res = apply_staged_directory_checked(&apply_source_dir, &target_dir, || {
+        let installed_exe = target_dir.join(exe_name);
+        let swap_res = apply_staged_directory_checked(&apply_source_dir, target_dir, || {
             if is_reparse_point(&installed_exe) {
                 return Err("installed executable cannot be a reparse point".to_owned());
             }
@@ -906,7 +756,12 @@ pub fn maybe_run_apply_helper_from_env_verified(
             // Quarantine pending state only if `update_dir` and `pending.state` are not reparse points.
             if !is_reparse_point(&update_dir) {
                 let pending_file = update_dir.join(PENDING_FILE_NAME);
-                let failed_file = update_dir.join("pending.state.failed");
+                let mut failed_file = update_dir.join("pending.state.failed");
+                if failed_file.is_file() && !is_reparse_point(&failed_file) {
+                    let _ = fs::remove_file(&failed_file);
+                } else if failed_file.is_dir() {
+                    failed_file = update_dir.join(format!("pending.state.failed.{}", std::process::id()));
+                }
                 if !is_reparse_point(&pending_file) && !is_reparse_point(&failed_file) {
                     let _ = fs::rename(&pending_file, &failed_file);
                 }
@@ -931,23 +786,25 @@ pub fn maybe_run_apply_helper_from_env_verified(
     }
 
     if relaunch {
-        let new_exe = target_dir.join(&exe_name);
-        if new_exe.is_file() {
-            let mut cmd = Command::new(&new_exe);
-            cmd.arg("--update-just-applied").arg(&version);
-            cmd.current_dir(&target_dir);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-                cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("failed relaunching updated exe: {e}"))?;
+        let new_exe = target_dir.join(exe_name);
+        if !new_exe.is_file() {
+            return Err(format!(
+                "updated executable missing before relaunch: {}",
+                new_exe.display()
+            ));
         }
+        before_relaunch();
+        Command::new(&new_exe)
+            .arg("--update-just-applied")
+            .arg(version)
+            .current_dir(target_dir)
+            .spawn()
+            .map_err(|e| format!("failed relaunching updated exe: {e}"))?;
+    } else {
+        before_relaunch();
     }
 
-    Ok(Some(0))
+    Ok(())
 }
 
 /// Replace files in `target_dir` from `staged_dir`, preserving user `*.ron` configs and rolling
@@ -975,7 +832,7 @@ where
         }
         for (original, backup) in backups.into_iter().rev() {
             let _ = fs::remove_file(&original);
-            let _ = fs::rename(&backup, &original);
+            let _ = rename_with_retry(&backup, &original);
         }
         return Err(err);
     }
@@ -993,6 +850,105 @@ fn should_skip_file(rel_path: &Path) -> bool {
     // Preserve live user RON configuration files (`notipop-vr.ron`, `vr-notifications.ron`),
     // while still updating shipped `*.ron.example` templates.
     lower.ends_with(".ron")
+}
+
+fn is_transient_lock_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 8 && is_transient_lock_error(&err) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file()
+        || !mb.is_file()
+        || ma.file_type().is_symlink()
+        || mb.file_type().is_symlink()
+        || is_reparse_point(a)
+        || is_reparse_point(b)
+        || ma.len() != mb.len()
+    {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 16 * 1024];
+    let mut buf_b = [0u8; 16 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut buf_a) else {
+            return false;
+        };
+        if na == 0 {
+            let mut extra = [0u8; 1];
+            return matches!(fb.read(&mut extra), Ok(0));
+        }
+        if fb.read_exact(&mut buf_b[..na]).is_err() || buf_a[..na] != buf_b[..na] {
+            return false;
+        }
+    }
+}
+
+fn choose_backup_path(dst_path: &Path) -> Result<PathBuf, String> {
+    let mut backup = dst_path.as_os_str().to_owned();
+    backup.push(".old");
+    let primary = PathBuf::from(backup);
+    if is_reparse_point(&primary) {
+        return Err(format!(
+            "backup path cannot be a reparse point: {}",
+            primary.display()
+        ));
+    }
+    if primary.is_dir() {
+        return Err(format!(
+            "backup path is a directory: {}",
+            primary.display()
+        ));
+    }
+    if !primary.exists() || fs::remove_file(&primary).is_ok() {
+        return Ok(primary);
+    }
+    // Primary `.old` is still locked (e.g., older process or AV scan): pick a unique `.old`
+    // name so the swap still succeeds; `cleanup_old_backups` removes all `*.old` next startup.
+    let pid = std::process::id();
+    for seq in 0u32..32 {
+        let mut alt_os = dst_path.as_os_str().to_owned();
+        alt_os.push(format!(".{pid}.{seq}.old"));
+        let alt = PathBuf::from(alt_os);
+        if is_reparse_point(&alt) {
+            continue;
+        }
+        if !alt.exists() {
+            return Ok(alt);
+        }
+    }
+    Err(format!(
+        "no available backup path for {}",
+        dst_path.display()
+    ))
 }
 
 fn apply_recursive(
@@ -1032,6 +988,11 @@ fn apply_recursive(
             if dst_path.is_dir() {
                 return Err(format!("cannot replace directory with file: {}", dst_path.display()));
             }
+            // Skip replacing existing regular files whose bytes are already identical (reduces
+            // lock contention on unchanged DLLs and avoids unnecessary disk churn).
+            if dst_path.exists() && files_identical(&src_path, &dst_path) {
+                continue;
+            }
             // Write to sibling `.new` and sync before touching the live destination file.
             let mut new_os = dst_path.as_os_str().to_owned();
             new_os.push(".new");
@@ -1054,21 +1015,14 @@ fn apply_recursive(
                     .map_err(|e| format!("failed syncing {}: {e}", new_path.display()))?;
             }
             if dst_path.exists() {
-                let mut backup = dst_path.as_os_str().to_owned();
-                backup.push(".old");
-                let backup_path = PathBuf::from(backup);
-                if is_reparse_point(&backup_path) {
-                    let _ = fs::remove_file(&new_path);
-                    return Err(format!("backup path cannot be a reparse point: {}", backup_path.display()));
-                }
-                if backup_path.is_dir() {
-                    let _ = fs::remove_file(&new_path);
-                    return Err(format!("backup path is a directory: {}", backup_path.display()));
-                }
-                if backup_path.is_file() {
-                    let _ = fs::remove_file(&backup_path);
-                }
-                fs::rename(&dst_path, &backup_path).map_err(|e| {
+                let backup_path = match choose_backup_path(&dst_path) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = fs::remove_file(&new_path);
+                        return Err(err);
+                    }
+                };
+                rename_with_retry(&dst_path, &backup_path).map_err(|e| {
                     let _ = fs::remove_file(&new_path);
                     format!(
                         "failed backing up {} -> {}: {e}",
@@ -1080,7 +1034,7 @@ fn apply_recursive(
             } else {
                 created_new.push(dst_path.clone());
             }
-            fs::rename(&new_path, &dst_path).map_err(|e| {
+            rename_with_retry(&new_path, &dst_path).map_err(|e| {
                 let _ = fs::remove_file(&new_path);
                 format!(
                     "failed committing {} -> {}: {e}",
@@ -1090,45 +1044,6 @@ fn apply_recursive(
             })?;
         }
     }
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
-    use std::ffi::c_void;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_OBJECT_0: u32 = 0;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-    }
-
-    // SAFETY: Standard Win32 wait on parent PID handle; closed immediately after wait.
-    let wait_rc = unsafe {
-        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            // Process already exited.
-            return Ok(());
-        }
-        let rc = WaitForSingleObject(handle, timeout_ms);
-        let _ = CloseHandle(handle);
-        rc
-    };
-    if wait_rc != WAIT_OBJECT_0 {
-        return Err(format!(
-            "timed out or failed waiting for process {pid} to exit (rc=0x{wait_rc:08x})"
-        ));
-    }
-    // Brief settle delay so Windows releases image section / AV file locks.
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) -> Result<(), String> {
     Ok(())
 }
 
@@ -1390,6 +1305,115 @@ mod tests {
         clear_pending_state(&update_dir);
         assert!(!update_dir.join(PENDING_SUMS_FILE_NAME).exists());
         assert!(!update_dir.join(PENDING_SIG_FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_pending_update_in_place_swaps_and_preserves_ron() {
+        let base = std::env::temp_dir().join(format!("gh-upd-inplace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let update_dir = base.join(UPDATE_DIR_NAME);
+        let wrapper = update_dir.join("staged-0.4.2");
+        let staged = wrapper.join("notipop-vr-v0.4.2-win64");
+        fs::create_dir_all(&staged).unwrap();
+
+        let current_exe = base.join("notipop-vr.exe");
+        fs::write(&current_exe, b"OLD-BIN").unwrap();
+        fs::write(base.join("notipop-vr.ron"), b"user-config").unwrap();
+        fs::write(staged.join("notipop-vr.exe"), b"NEW-BIN").unwrap();
+
+        let exe_hash = crate::sha256::sha256_hex(b"NEW-BIN");
+        let pending = PendingUpdate {
+            version: "0.4.2".to_owned(),
+            staged_dir: staged.clone(),
+            exe_name: "notipop-vr.exe".to_owned(),
+            exe_sha256: exe_hash,
+            archive_name: Some("notipop-vr-v0.4.2-win64.zip".to_owned()),
+        };
+        write_pending_state(&update_dir, &pending).unwrap();
+
+        apply_pending_update_in_place(&current_exe, &pending, None, false)
+            .expect("in-place swap succeeds");
+
+        assert_eq!(fs::read(&current_exe).unwrap(), b"NEW-BIN");
+        assert_eq!(fs::read(base.join("notipop-vr.exe.old")).unwrap(), b"OLD-BIN");
+        assert_eq!(fs::read(base.join("notipop-vr.ron")).unwrap(), b"user-config");
+        assert!(!update_dir.join(PENDING_FILE_NAME).exists());
+        assert!(!staged.exists());
+        assert!(!wrapper.exists());
+
+        cleanup_old_backups(&current_exe);
+        assert!(!base.join("notipop-vr.exe.old").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_skips_identical_files_and_cleans_stale_apply_fresh_dirs() {
+        let base = std::env::temp_dir().join(format!("gh-upd-ident-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let staged = base.join("staged");
+        let target = base.join("target");
+        let update_dir = target.join(UPDATE_DIR_NAME);
+        let stale_fresh = update_dir.join("apply-fresh-99999");
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(&stale_fresh).unwrap();
+
+        fs::write(target.join("same.dll"), b"UNCHANGED-BYTES").unwrap();
+        fs::write(staged.join("same.dll"), b"UNCHANGED-BYTES").unwrap();
+        fs::write(target.join("app.exe"), b"V1").unwrap();
+        fs::write(staged.join("app.exe"), b"V2").unwrap();
+        fs::write(stale_fresh.join("leftover.bin"), b"stale").unwrap();
+
+        apply_staged_directory(&staged, &target).expect("apply succeeds");
+        assert!(!target.join("same.dll.old").exists(), "identical file should not churn");
+        assert_eq!(fs::read(target.join("app.exe")).unwrap(), b"V2");
+        assert_eq!(fs::read(target.join("app.exe.old")).unwrap(), b"V1");
+
+        cleanup_old_backups(&target.join("app.exe"));
+        assert!(!target.join("app.exe.old").exists());
+        assert!(!stale_fresh.exists(), "stale apply-fresh dir should be cleaned");
+
+        // Verify unique backup fallback works when primary `.old` cannot be removed (locked).
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let primary_old = target.join("app.exe.old");
+            fs::write(&primary_old, b"LOCKED-OLD").unwrap();
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&primary_old)
+                .expect("lock primary .old");
+            let alt = choose_backup_path(&target.join("app.exe")).expect("fallback backup path");
+            assert_ne!(alt, primary_old);
+            assert_eq!(alt.extension().and_then(|e| e.to_str()), Some("old"));
+            drop(_lock);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_staged_directory_checked_rolls_back_on_post_verify_error() {
+        let base = std::env::temp_dir().join(format!("gh-upd-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let staged = base.join("staged");
+        let target = base.join("target");
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        fs::write(target.join("notipop-vr.exe"), b"GOOD-OLD").unwrap();
+        fs::write(staged.join("notipop-vr.exe"), b"BAD-NEW").unwrap();
+        fs::write(staged.join("added.dll"), b"NEW-SIBLING").unwrap();
+
+        let res = apply_staged_directory_checked(&staged, &target, || {
+            Err("simulated hash mismatch".to_owned())
+        });
+        assert!(res.is_err());
+        assert_eq!(fs::read(target.join("notipop-vr.exe")).unwrap(), b"GOOD-OLD");
+        assert!(!target.join("added.dll").exists());
+        assert!(!target.join("notipop-vr.exe.old").exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

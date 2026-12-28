@@ -16,18 +16,6 @@ use vr_notifications::ui::{
 use vr_notifications::vr::{HeadlessPresenter, VrPresenter};
 
 fn main() {
-    // Handle detached self-update helper invocation before touching CLI/config/mutexes.
-    // Always pass Notipop-VR's pinned hybrid Ed25519 + SLH-DSA policy so even a manually
-    // invoked helper refuses unverified or tampered staged updates.
-    let apply_policy = vr_notifications::updater::apply_auth_policy();
-    match github_auto_updater::maybe_run_apply_helper_from_env_verified(Some(&apply_policy)) {
-        Ok(Some(code)) => std::process::exit(code),
-        Ok(None) => {}
-        Err(err) => {
-            eprintln!("update apply error: {err}");
-            std::process::exit(1);
-        }
-    }
     if let Err(err) = run() {
         eprintln!("error: {err}");
         std::process::exit(1);
@@ -639,7 +627,7 @@ fn run_daemon_headless(
     just_applied_version: Option<String>,
 ) -> Result<(), String> {
     let presenter = HeadlessPresenter::new_connected();
-    run_daemon_with_presenter(
+    let _ = run_daemon_with_presenter(
         config,
         config_path,
         presenter,
@@ -647,7 +635,8 @@ fn run_daemon_headless(
         strict_preference,
         just_applied_version,
         false,
-    )
+    )?;
+    Ok(())
 }
 
 fn run_daemon_steamvr(
@@ -658,33 +647,60 @@ fn run_daemon_steamvr(
     just_applied_version: Option<String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    let Some(_single_instance) = acquire_single_instance_guard()? else {
-        println!("Notipop-VR is already running.");
-        return Ok(());
+    let single_instance = {
+        let Some(guard) = acquire_single_instance_guard()? else {
+            println!("Notipop-VR is already running.");
+            return Ok(());
+        };
+        Some(guard)
     };
+    #[cfg(target_os = "windows")]
+    let mut single_instance = single_instance;
 
-    // Always clean stale `.old`/`.new`/helper backups; only auto-apply staged updates when
-    // BOTH user config enables auto-updates AND hybrid signing keys are pinned (fail closed).
+    // Always clean stale `.old`/`.new` backups; only auto-apply staged updates when BOTH user
+    // config enables auto-updates AND hybrid signing keys are pinned (fail closed).
+    // Hold the single-instance mutex through the popup, extraction, and NTFS swap, dropping it
+    // only immediately before launching the updated binary.
     if let Ok(exe_path) = std::env::current_exe() {
+        github_auto_updater::cleanup_old_backups(&exe_path);
         if config.updates.enabled && vr_notifications::updater::hybrid_signing_keys_configured() {
-            match vr_notifications::updater::maybe_apply_pending_on_startup(
+            let apply_auth = vr_notifications::updater::apply_auth_policy();
+            if let Some(pending) = github_auto_updater::check_pending_update_verified(
                 &exe_path,
                 env!("CARGO_PKG_VERSION"),
-                just_applied_version.as_deref(),
-            ) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(err) => eprintln!("warning: pending update apply skipped: {err}"),
+                &apply_auth,
+            ) && just_applied_version.as_deref() != Some(pending.version.as_str())
+            {
+                let res = vr_notifications::updater::install_and_restart_with_popup_before_relaunch(
+                    &exe_path,
+                    &pending,
+                    || {
+                        #[cfg(target_os = "windows")]
+                        drop(single_instance.take());
+                    },
+                );
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        eprintln!("warning: pending update apply skipped: {err}");
+                        #[cfg(target_os = "windows")]
+                        if single_instance.is_none() {
+                            single_instance = acquire_single_instance_guard()?;
+                            if single_instance.is_none() {
+                                println!("Notipop-VR is already running.");
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            github_auto_updater::cleanup_old_backups(&exe_path);
         }
     }
 
     #[cfg(feature = "steamvr")]
     {
         let presenter = vr_notifications::vr::steamvr::SteamVrOverlay::new();
-        run_daemon_with_presenter(
+        let pending_install = run_daemon_with_presenter(
             config,
             config_path,
             presenter,
@@ -692,10 +708,28 @@ fn run_daemon_steamvr(
             strict_preference,
             just_applied_version,
             true,
-        )
+        )?;
+        if let Some((pending, exe)) = pending_install
+            && let Err(err) =
+                vr_notifications::updater::install_and_restart_with_popup_before_relaunch(
+                    &exe,
+                    &pending,
+                    || {
+                        #[cfg(target_os = "windows")]
+                        drop(single_instance.take());
+                    },
+                )
+        {
+            eprintln!("error: failed to apply update in-place: {err}");
+        }
+        #[cfg(target_os = "windows")]
+        drop(single_instance.take());
+        Ok(())
     }
     #[cfg(not(feature = "steamvr"))]
     {
+        #[cfg(target_os = "windows")]
+        let _ = &single_instance;
         run_daemon_headless(
             config,
             config_path,
@@ -797,7 +831,7 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     strict_preference: bool,
     just_applied_version: Option<String>,
     enable_startup_update_check: bool,
-) -> Result<(), String> {
+) -> Result<Option<(github_auto_updater::PendingUpdate, PathBuf)>, String> {
     // Bounded queue (64 slots) limits peak in-flight notification memory under bursts.
     let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(64);
     let stop = install_shutdown_signal(tx.clone());
@@ -815,7 +849,7 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     if stop.load(Ordering::Acquire) {
         app.shutdown();
         println!("Notipop-VR shut down cleanly.");
-        return Ok(());
+        return Ok(None);
     }
 
     #[cfg(target_os = "windows")]
@@ -843,7 +877,7 @@ fn run_daemon_with_presenter<P: VrPresenter>(
         drop(listener);
         app.shutdown();
         println!("Notipop-VR shut down cleanly.");
-        return Ok(());
+        return Ok(None);
     }
 
     println!(
@@ -855,15 +889,11 @@ fn run_daemon_with_presenter<P: VrPresenter>(
     }
     app.run_event_loop(&rx, &stop);
     drop(listener);
-    if let (Some(pending), Some(exe)) = (app.take_pending_install(), current_exe.as_deref()) {
-        if let Err(err) = vr_notifications::updater::install_and_restart_with_popup(exe, &pending) {
-            eprintln!("error: failed to launch update helper: {err}");
-        } else {
-            return Ok(());
-        }
+    if let (Some(pending), Some(exe)) = (app.take_pending_install(), current_exe) {
+        return Ok(Some((pending, exe)));
     }
     println!("Notipop-VR shut down cleanly.");
-    Ok(())
+    Ok(None)
 }
 
 static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();

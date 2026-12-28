@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use github_auto_updater::{
     ApplyAuthPolicy, CheckOutcome, DEFAULT_ALLOWED_HOSTS, PendingUpdate, ReleaseInfo,
     UpdaterConfig, check_latest_release, check_pending_update_verified, cleanup_old_backups,
-    download_and_stage_release, show_update_popup, spawn_update_helper, verify_pending_manifest,
+    download_and_stage_release, show_update_popup, verify_pending_manifest,
 };
 
 use crate::config::UpdateInstallTiming;
@@ -74,7 +74,7 @@ pub const fn hybrid_signing_keys_configured() -> bool {
 }
 
 /// Hardened apply-time cryptographic verification policy enforced at startup, before showing
-/// the update popup, and inside the detached `updater-helper.exe --apply-update` process.
+/// the update popup, and immediately before in-place replacement.
 pub const fn apply_auth_policy() -> ApplyAuthPolicy<'static> {
     ApplyAuthPolicy {
         ed25519_pubkey: PINNED_ED25519_PUBKEY.as_ref(),
@@ -206,11 +206,11 @@ pub enum UpdateEvent {
     },
 }
 
-/// Run startup housekeeping: remove stale `.old` / helper files from a prior update and,
+/// Run startup housekeeping: remove stale `.old` / temp files from a prior update and,
 /// if a verified staged update newer than `current_version` is already waiting on disk
-/// (and was not just applied in this exact relaunch), show the popup and spawn the helper.
+/// (and was not just applied in this exact relaunch), show the popup and apply it in-place.
 ///
-/// Returns `Ok(true)` if the caller should exit immediately so the helper can swap binaries.
+/// Returns `Ok(true)` if the caller should exit immediately because the new binary was launched.
 pub fn maybe_apply_pending_on_startup(
     current_exe: &Path,
     current_version: &str,
@@ -232,14 +232,34 @@ pub fn maybe_apply_pending_on_startup(
     Ok(true)
 }
 
-/// Show a topmost auto-closing Windows popup informing the user, then spawn the verified
-/// detached apply helper (`updater-helper.exe`) configured to relaunch the updated binary.
+/// Show a topmost auto-closing Windows popup informing the user, then atomically replace the
+/// running executable in-process via NTFS rename-in-place (`exe -> .old`, `.new -> exe`) and
+/// launch the new binary normally (zero helper copy, zero `DETACHED_PROCESS`, zero `OpenProcess`).
 pub fn install_and_restart_with_popup(
     current_exe: &Path,
     pending: &PendingUpdate,
 ) -> Result<(), String> {
+    install_and_restart_with_popup_before_relaunch(current_exe, pending, || {})
+}
+
+/// Same as [`install_and_restart_with_popup`], invoking `before_relaunch` immediately before
+/// spawning the updated executable so callers can hold their single-instance mutex through the
+/// popup, extraction, and NTFS swap.
+pub fn install_and_restart_with_popup_before_relaunch<F>(
+    current_exe: &Path,
+    pending: &PendingUpdate,
+    before_relaunch: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
+    let policy = apply_auth_policy();
+    let target_dir = current_exe
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_owned())?;
+    github_auto_updater::apply::ensure_dir_writable(target_dir)?;
     let update_dir = github_auto_updater::apply::update_dir_for_exe(current_exe)?;
-    verify_pending_manifest(&update_dir, pending, &apply_auth_policy())?;
+    verify_pending_manifest(&update_dir, pending, &policy)?;
     let title = format!("Notipop-VR Update v{}", pending.version);
     let msg = format!(
         "A verified update to Notipop-VR v{} is ready.\n\
@@ -247,7 +267,13 @@ pub fn install_and_restart_with_popup(
         pending.version
     );
     show_update_popup(&title, &msg, UPDATE_POPUP_TIMEOUT_MS);
-    spawn_update_helper(current_exe, pending, true)
+    github_auto_updater::apply::apply_pending_update_in_place_with_hook(
+        current_exe,
+        pending,
+        Some(&policy),
+        true,
+        before_relaunch,
+    )
 }
 
 /// Spawn a one-shot background thread to check GitHub Releases and optionally download/verify/stage.

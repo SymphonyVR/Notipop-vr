@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "vr-notifications"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.98.1"
 description = "Notipop-VR — Lightweight standalone VR notification forwarder powered by NexaEngine Embedded"
@@ -46,7 +46,7 @@ fearless_simd = { version = "1.0.0", default-features = false, features = ["std"
 # Native SteamVR OpenVR overlay bindings (MIT).
 openvr_sys = { version = "2.1.4", optional = true }
 
-# Reusable zero-dependency GitHub Releases auto-updater with Ed25519 + SHA-256 verification.
+# Reusable GitHub Releases auto-updater with Ed25519 + SLH-DSA-SHA2-128s + SHA-256 verification.
 github-auto-updater = { path = "crates/github-auto-updater" }
 
 [target.'cfg(windows)'.dependencies]
@@ -79,4 +79,4 @@ opt-level = 2
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = false
+strip = "debuginfo"

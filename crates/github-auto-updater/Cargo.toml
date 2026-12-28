@@ -3,7 +3,10 @@ name = "github-auto-updater"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
-description = "Reusable, zero-dependency GitHub Releases auto-updater with SHA-256 verification and atomic Windows self-replacement"
+description = "Reusable GitHub Releases auto-updater with hybrid Ed25519 + SLH-DSA + SHA-256 verification and in-place Windows replacement"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+# Pure-Rust DEFLATE decompression (MIT OR Zlib OR Apache-2.0) — already present in Cargo.lock
+# transitively via `image`. Eliminates spawning external `System32\tar.exe` with CREATE_NO_WINDOW.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
