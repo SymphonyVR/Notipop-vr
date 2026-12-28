@@ -741,12 +741,12 @@ mod tests {
     #[test]
     fn default_and_preset_orientations_face_the_viewer() {
         let cases: &[(&str, [f32; 3], f32, f32)] = &[
-            ("default", [0.0, -0.08, -0.85], -5.0, 0.0),
-            ("top", [0.0, 0.18, -0.85], 12.0, 0.0),
-            ("center", [0.0, 0.0, -0.85], 0.0, 0.0),
-            ("bottom", [0.0, -0.14, -0.85], -9.0, 0.0),
-            ("bottom-left", [-0.26, -0.14, -0.90], -9.0, 16.0),
-            ("bottom-right", [0.26, -0.14, -0.90], -9.0, -16.0),
+            ("default", [0.0, -0.28, -0.85], -18.0, 0.0),
+            ("top", [0.0, 0.02, -0.85], 1.0, 0.0),
+            ("center", [0.0, -0.20, -0.85], -13.0, 0.0),
+            ("bottom", [0.0, -0.38, -0.85], -24.0, 0.0),
+            ("bottom-left", [-0.34, -0.34, -0.88], -20.0, 21.0),
+            ("bottom-right", [0.34, -0.34, -0.88], -20.0, -21.0),
         ];
         for &(name, pos, pitch, yaw) in cases {
             let m = headset_relative_matrix(pos, pitch, yaw);

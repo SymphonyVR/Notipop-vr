@@ -556,7 +556,7 @@ impl DashboardState {
             } else {
                 UpdateStatus::Disabled
             },
-            update_status_rev: 0,
+            update_status_rev: next_update_status_rev(),
             hovered: None,
             dragging: None,
             hmd_resize_dirty: false,
@@ -594,7 +594,7 @@ impl DashboardState {
             return false;
         }
         self.update_status = status;
-        self.update_status_rev = self.update_status_rev.wrapping_add(1);
+        self.update_status_rev = next_update_status_rev();
         if self.active && self.tab == DashboardTab::Updates {
             self.needs_render = true;
         }
@@ -989,8 +989,8 @@ impl DashboardState {
                 action.animation_preview_toggled = true;
             }
             ControlId::PresetTop => {
-                self.staged.overlay.position_meters = [0.0, 0.18, -0.85];
-                self.staged.overlay.pitch_deg = 12.0;
+                self.staged.overlay.position_meters = [0.0, 0.02, -0.85];
+                self.staged.overlay.pitch_deg = 1.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
                 self.needs_render = true;
@@ -1000,8 +1000,8 @@ impl DashboardState {
                 }
             }
             ControlId::PresetCenter => {
-                self.staged.overlay.position_meters = [0.0, 0.0, -0.85];
-                self.staged.overlay.pitch_deg = 0.0;
+                self.staged.overlay.position_meters = [0.0, -0.20, -0.85];
+                self.staged.overlay.pitch_deg = -13.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
                 self.needs_render = true;
@@ -1011,8 +1011,8 @@ impl DashboardState {
                 }
             }
             ControlId::PresetBottom => {
-                self.staged.overlay.position_meters = [0.0, -0.14, -0.85];
-                self.staged.overlay.pitch_deg = -9.0;
+                self.staged.overlay.position_meters = [0.0, -0.38, -0.85];
+                self.staged.overlay.pitch_deg = -24.0;
                 self.staged.overlay.yaw_deg = 0.0;
                 self.last_save_error = false;
                 self.needs_render = true;
@@ -1022,9 +1022,9 @@ impl DashboardState {
                 }
             }
             ControlId::PresetBottomLeft => {
-                self.staged.overlay.position_meters = [-0.26, -0.14, -0.90];
-                self.staged.overlay.pitch_deg = -9.0;
-                self.staged.overlay.yaw_deg = 16.0;
+                self.staged.overlay.position_meters = [-0.34, -0.34, -0.88];
+                self.staged.overlay.pitch_deg = -20.0;
+                self.staged.overlay.yaw_deg = 21.0;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -1033,9 +1033,9 @@ impl DashboardState {
                 }
             }
             ControlId::PresetBottomRight => {
-                self.staged.overlay.position_meters = [0.26, -0.14, -0.90];
-                self.staged.overlay.pitch_deg = -9.0;
-                self.staged.overlay.yaw_deg = -16.0;
+                self.staged.overlay.position_meters = [0.34, -0.34, -0.88];
+                self.staged.overlay.pitch_deg = -20.0;
+                self.staged.overlay.yaw_deg = -21.0;
                 self.last_save_error = false;
                 self.needs_render = true;
                 action.preview_xform_changed = true;
@@ -3057,6 +3057,12 @@ fn set_text_run_if_changed(world: &mut RenderWorld, run: TextRunHandle, next: &s
     if world.text_run_content_ref(run).map(|s| s.as_ref()) != Some(next) {
         world.set_text_run(run, Arc::from(next));
     }
+}
+
+fn next_update_status_rev() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_UPDATE_STATUS_REV: AtomicU64 = AtomicU64::new(1);
+    NEXT_UPDATE_STATUS_REV.fetch_add(1, Ordering::Relaxed)
 }
 
 const fn update_status_colors(status: &UpdateStatus) -> ([f32; 4], [u8; 4]) {

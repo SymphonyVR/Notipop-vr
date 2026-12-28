@@ -12,8 +12,8 @@
     "category": "notification",
     "title": "HMD-Matched PPD Card",
     "description": "Scaled offscreen target matched to Pico Neo 3 Pro angular density (~1.20× PPD oversample).",
-    "width": 640,
-    "height": 200
+    "width": 680,
+    "height": 212
   },
   {
     "file": "notification-preview.png",
@@ -140,6 +140,30 @@
     "category": "dashboard",
     "title": "Dashboard — Animation (Playing Preview)",
     "description": "Animation tab playing a full In -> Hold -> Out staged preview with Pop entry/exit timings.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-updates-default.png",
+    "category": "dashboard",
+    "title": "Dashboard — Updates (Up to Date)",
+    "description": "Updates tab with Auto-Update enabled, Same Startup timing, and verified up-to-date status.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-updates-available.png",
+    "category": "dashboard",
+    "title": "Dashboard — Updates (Update Available)",
+    "description": "Updates tab with Next Startup timing and an available release highlighting Install & Restart.",
+    "width": 1024,
+    "height": 720
+  },
+  {
+    "file": "dashboard-updates-disabled.png",
+    "category": "dashboard",
+    "title": "Dashboard — Updates (Disabled)",
+    "description": "Updates tab with Auto-Update turned off and Install Timing grayed out.",
     "width": 1024,
     "height": 720
   },

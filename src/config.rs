@@ -62,7 +62,7 @@ pub struct OverlayConfig {
     pub width_px: u32,
     /// Offscreen render target height in pixels (manual baseline: 320, 3.2:1 accessible aspect).
     pub height_px: u32,
-    /// Physical overlay width in meters inside VR (default 0.41 m; ~27.0° wide x 8.6° tall at 0.85 m).
+    /// Physical overlay width in meters inside VR (default 0.43 m at `[0.0, -0.28, -0.85]`, ~0.895 m).
     pub physical_width_meters: f32,
     /// Headset-relative position in meters: `[+right, +up, -forward]`.
     pub position_meters: [f32; 3],
@@ -106,10 +106,10 @@ impl Default for OverlayConfig {
         Self {
             width_px: 1024,
             height_px: 320,
-            physical_width_meters: 0.41,
-            position_meters: [0.0, -0.08, -0.85],
+            physical_width_meters: 0.43,
+            position_meters: [0.0, -0.28, -0.85],
             face_viewer: true,
-            pitch_deg: -5.0,
+            pitch_deg: -18.0,
             yaw_deg: 0.0,
             curvature: 0.15,
             opacity: 0.96,

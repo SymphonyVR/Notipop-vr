@@ -1056,8 +1056,8 @@ fn autostart_defaults_on_respects_steamvr_and_drag_submit_throttles() {
         .dashboard_events
         .push(DashboardEvent::PointerDown { x: 890.0, y: 579.0 });
     app.tick(t_tab + Duration::from_millis(100), sys);
-    assert_eq!(app.dashboard_state().staged.overlay.pitch_deg, -9.0);
-    assert_eq!(app.dashboard_state().staged.overlay.yaw_deg, -16.0);
+    assert_eq!(app.dashboard_state().staged.overlay.pitch_deg, -20.0);
+    assert_eq!(app.dashboard_state().staged.overlay.yaw_deg, -21.0);
     // Manual Pitch drag (row 3: y=164+3*64+24=380) disables face_viewer.
     app.presenter_mut()
         .dashboard_events

@@ -14,6 +14,7 @@ use image::{Rgba, RgbaImage};
 use vr_notifications::app::build_preview_badge_icon;
 use vr_notifications::config::{
     AppConfig, BehaviorConfig, ListenerBackendMode, PrivacyMode, TransitionStyle,
+    UpdateInstallTiming,
 };
 use vr_notifications::notification::{
     AppIcon, FilterDecision, Notification, NotificationFilter, NotificationId,
@@ -23,6 +24,7 @@ use vr_notifications::ui::{
     DASHBOARD_HEIGHT, DASHBOARD_WIDTH, DashboardRenderer, DashboardState, DashboardTab,
     EmbeddedNotificationRenderer,
 };
+use vr_notifications::updater::UpdateStatus;
 use vr_notifications::vr::{build_dashboard_thumbnail_rgba8, compute_hmd_matched_resolution};
 
 struct Args {
@@ -183,7 +185,8 @@ fn json_escape(input: &str) -> String {
 }
 
 fn make_discord_badge_icon(revision: u64) -> AppIcon {
-    let size = 192u32;
+    let size = 512u32;
+    let s = size as f32 / 192.0;
     let center = (size as f32) * 0.5 - 0.5;
     let radius = (size as f32) * 0.46;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -196,8 +199,10 @@ fn make_discord_badge_icon(revision: u64) -> AppIcon {
             if cov > 0.0 {
                 let off = ((y * size + x) * 4) as usize;
                 let a = (cov * 255.0 + 0.5) as u8;
-                let in_glyph = (54..138).contains(&x) && (66..114).contains(&y);
-                let in_tail = (66..90).contains(&x) && (114..132).contains(&y);
+                let lx = x as f32 / s;
+                let ly = y as f32 / s;
+                let in_glyph = (54.0..138.0).contains(&lx) && (66.0..114.0).contains(&ly);
+                let in_tail = (66.0..90.0).contains(&lx) && (114.0..132.0).contains(&ly);
                 if in_glyph || in_tail {
                     rgba[off..off + 4].copy_from_slice(&[248, 250, 252, a]);
                 } else {
@@ -206,12 +211,15 @@ fn make_discord_badge_icon(revision: u64) -> AppIcon {
             }
         }
     }
-    AppIcon::from_rgba8(size, size, &rgba, revision).expect("valid discord badge icon")
+    let img = RgbaImage::from_raw(size, size, rgba).expect("valid discord raw");
+    let small = imageops::resize(&img, 192, 192, FilterType::Lanczos3);
+    AppIcon::from_rgba8(192, 192, small.as_raw(), revision).expect("valid discord badge icon")
 }
 
 /// Full-bleed square gradient portrait demonstrating concentric rounded-corner masking.
 fn make_fullbleed_square_icon(revision: u64) -> AppIcon {
-    let size = 192u32;
+    let size = 512u32;
+    let s = size as f32 / 192.0;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let inv = 1.0 / (size as f32);
     for y in 0..size {
@@ -225,29 +233,37 @@ fn make_fullbleed_square_icon(revision: u64) -> AppIcon {
             rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
         }
     }
-    // Crisp stylized mountain/sun horizon silhouette so the full-bleed corners are obvious.
+    // Smooth anti-aliased stylized mountain/sun horizon silhouette so the full-bleed corners are obvious.
     for y in 0..size {
         for x in 0..size {
             let px = x as f32;
             let py = y as f32;
             let off = ((y * size + x) * 4) as usize;
-            if (px - 132.0).hypot(py - 56.0) <= 22.0 {
-                rgba[off..off + 4].copy_from_slice(&[255, 244, 196, 255]);
+            let mut rgb = [rgba[off] as f32, rgba[off + 1] as f32, rgba[off + 2] as f32];
+            let sun_cov = (22.0 * s + 0.5 - (px - 132.0 * s).hypot(py - 56.0 * s)).clamp(0.0, 1.0);
+            if sun_cov > 0.0 {
+                let s_px = lerp_rgb(rgb, [255.0, 244.0, 196.0], sun_cov);
+                rgb = [s_px[0] as f32, s_px[1] as f32, s_px[2] as f32];
             }
-            let ridge1 = 132.0 + (px - 58.0).abs() * 0.72;
-            let ridge2 = 114.0 + (px - 128.0).abs() * 0.85;
-            if py >= ridge1 || py >= ridge2 {
-                rgba[off..off + 4].copy_from_slice(&[18, 26, 46, 255]);
-            }
+            let ridge1 = 132.0 * s + (px - 58.0 * s).abs() * 0.72;
+            let ridge2 = 114.0 * s + (px - 128.0 * s).abs() * 0.85;
+            let ridge_cov = ((py - ridge1) / 1.0_f32.hypot(0.72) + 0.5)
+                .clamp(0.0, 1.0)
+                .max(((py - ridge2) / 1.0_f32.hypot(0.85) + 0.5).clamp(0.0, 1.0));
+            let final_rgba = lerp_rgb(rgb, [18.0, 26.0, 46.0], ridge_cov);
+            rgba[off..off + 4].copy_from_slice(&final_rgba);
         }
     }
-    AppIcon::from_rgba8(size, size, &rgba, revision).expect("valid full-bleed icon")
+    let img = RgbaImage::from_raw(size, size, rgba).expect("valid full-bleed raw");
+    let small = imageops::resize(&img, 192, 192, FilterType::Lanczos3);
+    AppIcon::from_rgba8(192, 192, small.as_raw(), revision).expect("valid full-bleed icon")
 }
 
 /// Encodes a synthetic avatar to PNG and runs it through `AppIcon::decode_encoded_with_options`
 /// with `circle_crop = true` so the output matches Windows `hint-crop="circle"` rendering verbatim.
 fn make_circle_avatar_icon(revision: u64) -> AppIcon {
-    let size = 192u32;
+    let size = 512u32;
+    let s = size as f32 / 192.0;
     let mut img = RgbaImage::new(size, size);
     for (x, y, px) in img.enumerate_pixels_mut() {
         let u = x as f32 / size as f32;
@@ -255,53 +271,77 @@ fn make_circle_avatar_icon(revision: u64) -> AppIcon {
         let r = (124.0 + 115.0 * (1.0 - v)).clamp(0.0, 255.0) as u8;
         let g = (52.0 + 96.0 * u).clamp(0.0, 255.0) as u8;
         let b = (168.0 + 72.0 * v).clamp(0.0, 255.0) as u8;
-        let dx = x as f32 - 96.0;
-        let dy_head = y as f32 - 74.0;
-        let dy_body = y as f32 - 166.0;
-        let is_avatar = dx.hypot(dy_head) <= 30.0 || (dx / 54.0).hypot(dy_body / 48.0) <= 1.0;
-        if is_avatar {
-            *px = Rgba([248, 250, 255, 255]);
-        } else {
-            *px = Rgba([r, g, b, 255]);
-        }
+        let dx = x as f32 - 96.0 * s;
+        let dy_head = y as f32 - 74.0 * s;
+        let dy_body = y as f32 - 166.0 * s;
+        let head_cov = (30.0 * s + 0.5 - dx.hypot(dy_head)).clamp(0.0, 1.0);
+        let rx = 54.0 * s;
+        let ry = 48.0 * s;
+        let e = (dx / rx).hypot(dy_body / ry);
+        let grad = (dx / (rx * rx)).hypot(dy_body / (ry * ry)).max(1e-6);
+        let body_cov = ((1.0 - e) / grad + 0.5).clamp(0.0, 1.0);
+        let cov = head_cov.max(body_cov);
+        *px = Rgba(lerp_rgb([r as f32, g as f32, b as f32], [248.0, 250.0, 255.0], cov));
     }
     let mut png_bytes = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut png_bytes);
     img.write_to(&mut cursor, image::ImageFormat::Png)
         .expect("encode circle avatar PNG");
-    AppIcon::decode_encoded_with_options(&png_bytes, size, true, revision)
+    AppIcon::decode_encoded_with_options(&png_bytes, 192, true, revision)
         .expect("decode circle avatar icon")
 }
 
-/// Crisp Steam-inspired dark-slate badge with connecting nodes.
+#[inline]
+fn lerp_rgb(bg: [f32; 3], fg: [f32; 3], cov: f32) -> [u8; 4] {
+    let t = cov.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    [
+        (bg[0] * inv + fg[0] * t + 0.5).clamp(0.0, 255.0) as u8,
+        (bg[1] * inv + fg[1] * t + 0.5).clamp(0.0, 255.0) as u8,
+        (bg[2] * inv + fg[2] * t + 0.5).clamp(0.0, 255.0) as u8,
+        255,
+    ]
+}
+
+#[inline]
+fn ring_coverage(dist: f32, inner_r: f32, outer_r: f32) -> f32 {
+    let outer = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
+    let inner = (dist - inner_r + 0.5).clamp(0.0, 1.0);
+    (outer + inner - 1.0).clamp(0.0, 1.0)
+}
+
+/// Crisp Steam-inspired dark-slate badge with anti-aliased connecting node rings.
 fn make_steam_badge_icon(revision: u64) -> AppIcon {
-    let size = 192u32;
+    let size = 512u32;
+    let s = size as f32 / 192.0;
     let center = (size as f32) * 0.5 - 0.5;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
             let v = y as f32 / size as f32;
-            let bg_r = (20.0 + 14.0 * v) as u8;
-            let bg_g = (44.0 + 52.0 * v) as u8;
-            let bg_b = (86.0 + 76.0 * v) as u8;
+            let outer_bg = [14.0, 24.0, 46.0];
+            let disc_bg = [20.0 + 14.0 * v, 44.0 + 52.0 * v, 86.0 + 76.0 * v];
             let px = x as f32;
             let py = y as f32;
-            let d1 = (px - 118.0).hypot(py - 72.0);
-            let d2 = (px - 72.0).hypot(py - 122.0);
-            let is_ring1 = (18.0..=30.0).contains(&d1) || d1 <= 11.0;
-            let is_ring2 = (11.0..=20.0).contains(&d2);
+            let disc_cov = (90.0 * s + 0.5 - (px - center).hypot(py - center)).clamp(0.0, 1.0);
+            let base = [
+                outer_bg[0] * (1.0 - disc_cov) + disc_bg[0] * disc_cov,
+                outer_bg[1] * (1.0 - disc_cov) + disc_bg[1] * disc_cov,
+                outer_bg[2] * (1.0 - disc_cov) + disc_bg[2] * disc_cov,
+            ];
+            let d1 = (px - 118.0 * s).hypot(py - 72.0 * s);
+            let d2 = (px - 72.0 * s).hypot(py - 122.0 * s);
+            let ring1 = ring_coverage(d1, 18.0 * s, 30.0 * s).max((11.0 * s + 0.5 - d1).clamp(0.0, 1.0));
+            let ring2 = ring_coverage(d2, 11.0 * s, 20.0 * s);
+            let glyph_cov = ring1.max(ring2);
             let off = ((y * size + x) * 4) as usize;
-            let in_disc = (px - center).hypot(py - center) <= 90.0;
-            if is_ring1 || is_ring2 {
-                rgba[off..off + 4].copy_from_slice(&[240, 246, 255, 255]);
-            } else if in_disc {
-                rgba[off..off + 4].copy_from_slice(&[bg_r, bg_g, bg_b, 255]);
-            } else {
-                rgba[off..off + 4].copy_from_slice(&[14, 24, 46, 255]);
-            }
+            let px_rgba = lerp_rgb(base, [240.0, 246.0, 255.0], glyph_cov);
+            rgba[off..off + 4].copy_from_slice(&px_rgba);
         }
     }
-    AppIcon::from_rgba8(size, size, &rgba, revision).expect("valid steam badge icon")
+    let img = RgbaImage::from_raw(size, size, rgba).expect("valid steam raw");
+    let small = imageops::resize(&img, 192, 192, FilterType::Lanczos3);
+    AppIcon::from_rgba8(192, 192, small.as_raw(), revision).expect("valid steam badge icon")
 }
 
 fn render_notif_card(
@@ -529,9 +569,30 @@ fn main() -> Result<(), String> {
     let now_sys = UNIX_EPOCH + Duration::from_secs(1_766_500_000);
     let only = args.only.as_deref();
 
-    let mut notif_renderer = EmbeddedNotificationRenderer::new(&base_cfg.overlay);
+    let base_w = base_cfg.overlay.width_px.clamp(256, 2048);
+    let base_h = base_cfg.overlay.height_px.clamp(96, 1024);
+    let (notif_w, notif_h, notif_post_upscale) =
+        if base_w.saturating_mul(args.upscale) <= 2048 && base_h.saturating_mul(args.upscale) <= 1024
+        {
+            (base_w * args.upscale, base_h * args.upscale, 1)
+        } else {
+            (base_w, base_h, args.upscale)
+        };
+    let mut notif_renderer = if notif_post_upscale == 1 && args.upscale > 1 {
+        EmbeddedNotificationRenderer::new_for_hmd(notif_w, notif_h, &base_cfg.overlay)
+    } else {
+        EmbeddedNotificationRenderer::new(&base_cfg.overlay)
+    };
+    let (hmd_w, hmd_h, hmd_post_upscale) =
+        if args.hmd_res.0.saturating_mul(args.upscale) <= 2048
+            && args.hmd_res.1.saturating_mul(args.upscale) <= 1024
+        {
+            (args.hmd_res.0 * args.upscale, args.hmd_res.1 * args.upscale, 1)
+        } else {
+            (args.hmd_res.0, args.hmd_res.1, args.upscale)
+        };
     let mut hmd_renderer =
-        EmbeddedNotificationRenderer::new_for_hmd(args.hmd_res.0, args.hmd_res.1, &base_cfg.overlay);
+        EmbeddedNotificationRenderer::new_for_hmd(hmd_w, hmd_h, &base_cfg.overlay);
     let mut dash_renderer = DashboardRenderer::new();
 
     let discord_icon = make_discord_badge_icon(1);
@@ -582,7 +643,7 @@ fn main() -> Result<(), String> {
             &discord_notif,
             Some(&discord_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-discord.png",
@@ -599,7 +660,7 @@ fn main() -> Result<(), String> {
             &discord_notif,
             Some(&discord_icon),
             now_sys,
-            args.upscale,
+            hmd_post_upscale,
         );
         let desc = if args.hmd_res_overridden {
             "Scaled offscreen target rendered at custom --hmd-res override."
@@ -630,7 +691,7 @@ fn main() -> Result<(), String> {
             &preview_notif,
             Some(&preview_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-preview.png",
@@ -656,7 +717,7 @@ fn main() -> Result<(), String> {
             &notif,
             Some(&fullbleed_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-fullbleed-icon.png",
@@ -682,7 +743,7 @@ fn main() -> Result<(), String> {
             &notif,
             Some(&circle_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-circle-avatar.png",
@@ -708,7 +769,7 @@ fn main() -> Result<(), String> {
             &notif,
             Some(&steam_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-steam.png",
@@ -729,7 +790,13 @@ fn main() -> Result<(), String> {
             created_at: now_sys - Duration::from_secs(300),
             icon_key: None,
         };
-        let img = render_notif_card(&mut notif_renderer, &notif, None, now_sys, args.upscale);
+        let img = render_notif_card(
+            &mut notif_renderer,
+            &notif,
+            None,
+            now_sys,
+            notif_post_upscale,
+        );
         push_card(
             "notification-monogram-fallback.png",
             "notification",
@@ -755,7 +822,7 @@ fn main() -> Result<(), String> {
             &notif,
             Some(&discord_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-multilingual.png",
@@ -773,7 +840,7 @@ fn main() -> Result<(), String> {
             &notif,
             Some(&discord_icon),
             now_sys,
-            args.upscale,
+            notif_post_upscale,
         );
         push_card(
             "notification-privacy-body.png",
@@ -786,7 +853,13 @@ fn main() -> Result<(), String> {
 
     if wanted(only, "notification-privacy-all.png") {
         let notif = apply_privacy(PrivacyMode::HideTitleAndBody, discord_notif);
-        let img = render_notif_card(&mut notif_renderer, &notif, None, now_sys, args.upscale);
+        let img = render_notif_card(
+            &mut notif_renderer,
+            &notif,
+            None,
+            now_sys,
+            notif_post_upscale,
+        );
         push_card(
             "notification-privacy-all.png",
             "notification",
@@ -838,9 +911,9 @@ fn main() -> Result<(), String> {
         let mut state = DashboardState::new(&base_cfg);
         state.on_enter_tab();
         state.set_backend_status(winrt_active_status);
-        state.staged.overlay.position_meters = [-0.26, -0.14, -0.90];
-        state.staged.overlay.pitch_deg = -9.0;
-        state.staged.overlay.yaw_deg = 16.0;
+        state.staged.overlay.position_meters = [-0.34, -0.34, -0.88];
+        state.staged.overlay.pitch_deg = -20.0;
+        state.staged.overlay.yaw_deg = 21.0;
         state.staged.overlay.physical_width_meters = 0.48;
         let img = render_dashboard_card(
             &mut dash_renderer,
@@ -861,9 +934,9 @@ fn main() -> Result<(), String> {
 
     if wanted(only, "dashboard-placement-applied-unsaved.png") {
         let mut active_cfg = base_cfg.clone();
-        active_cfg.overlay.position_meters = [0.26, -0.14, -0.90];
-        active_cfg.overlay.pitch_deg = -9.0;
-        active_cfg.overlay.yaw_deg = -16.0;
+        active_cfg.overlay.position_meters = [0.34, -0.34, -0.88];
+        active_cfg.overlay.pitch_deg = -20.0;
+        active_cfg.overlay.yaw_deg = -21.0;
         let mut state = DashboardState::new(&active_cfg);
         state.on_enter_tab();
         state.set_backend_status(winrt_active_status);
@@ -1011,6 +1084,87 @@ fn main() -> Result<(), String> {
             "dashboard",
             "Dashboard — Animation (Playing Preview)",
             "Animation tab playing a full In -> Hold -> Out staged preview with Pop entry/exit timings.",
+            img,
+        )?;
+    }
+
+    if wanted(only, "dashboard-updates-default.png") {
+        let mut active_cfg = base_cfg.clone();
+        active_cfg.updates.enabled = true;
+        active_cfg.updates.install_timing = UpdateInstallTiming::SameStartup;
+        let mut state = DashboardState::new(&active_cfg);
+        state.on_enter_tab();
+        state.tab = DashboardTab::Updates;
+        state.set_backend_status(winrt_active_status);
+        let _ = state.set_update_status(UpdateStatus::UpToDate {
+            latest: env!("CARGO_PKG_VERSION").to_owned(),
+        });
+        let img = render_dashboard_card(
+            &mut dash_renderer,
+            &state,
+            &active_cfg,
+            &active_cfg,
+            args.hmd_res,
+            args.upscale,
+        );
+        push_card(
+            "dashboard-updates-default.png",
+            "dashboard",
+            "Dashboard — Updates (Up to Date)",
+            "Updates tab with Auto-Update enabled, Same Startup timing, and verified up-to-date status.",
+            img,
+        )?;
+    }
+
+    if wanted(only, "dashboard-updates-available.png") {
+        let mut active_cfg = base_cfg.clone();
+        active_cfg.updates.enabled = true;
+        active_cfg.updates.install_timing = UpdateInstallTiming::NextStartup;
+        let mut state = DashboardState::new(&active_cfg);
+        state.on_enter_tab();
+        state.tab = DashboardTab::Updates;
+        state.set_backend_status(winrt_active_status);
+        let _ = state.set_update_status(UpdateStatus::Available {
+            version: "0.4.1".to_owned(),
+        });
+        let img = render_dashboard_card(
+            &mut dash_renderer,
+            &state,
+            &active_cfg,
+            &active_cfg,
+            args.hmd_res,
+            args.upscale,
+        );
+        push_card(
+            "dashboard-updates-available.png",
+            "dashboard",
+            "Dashboard — Updates (Update Available)",
+            "Updates tab with Next Startup timing and an available release highlighting Install & Restart.",
+            img,
+        )?;
+    }
+
+    if wanted(only, "dashboard-updates-disabled.png") {
+        let mut active_cfg = base_cfg.clone();
+        active_cfg.updates.enabled = false;
+        let mut state = DashboardState::new(&active_cfg);
+        state.on_enter_tab();
+        state.tab = DashboardTab::Updates;
+        state.set_backend_status(winrt_active_status);
+        let _ = state.set_update_status(UpdateStatus::Disabled);
+        let img = render_dashboard_card(
+            &mut dash_renderer,
+            &state,
+            &active_cfg,
+            &active_cfg,
+            args.hmd_res,
+            args.upscale,
+        );
+        push_card(
+            "dashboard-updates-disabled.png",
+            "dashboard",
+            "Dashboard — Updates (Disabled)",
+            "Updates tab with Auto-Update turned off and Install Timing grayed out.",
             img,
         )?;
     }
