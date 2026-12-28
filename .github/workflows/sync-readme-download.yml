@@ -1,0 +1,103 @@
+name: Sync README Direct Download Link
+
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-readme-download
+  cancel-in-progress: true
+
+jobs:
+  sync-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Sync latest release direct-download URLs in README.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "Notipop-VR-Readme-Sync",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
+
+          tag = release.get("tag_name", "")
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?", tag):
+              print(f"Skipping: unexpected latest release tag_name {tag!r}")
+              sys.exit(0)
+
+          asset_re = re.compile(r"^notipop-vr-v\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?-win64\.zip$")
+          asset_name = None
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if asset_re.fullmatch(name):
+                  asset_name = name
+                  break
+
+          if not asset_name:
+              print(f"Skipping: release {tag} has no matching notipop-vr-v*-win64.zip asset yet")
+              sys.exit(0)
+
+          direct_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+
+          with open("README.md", "r", encoding="utf-8", newline="") as f:
+              original = f.read()
+
+          url_pattern = re.compile(
+              rf"https://github\.com/{re.escape(repo)}/releases/download/v[^/\s)]+/notipop-vr-v[^/\s)]+-win64\.zip"
+          )
+          label_pattern = re.compile(
+              r"`notipop-vr-v[0-9][^`\s]*-win64\.zip`"
+          )
+
+          updated = url_pattern.sub(direct_url, original)
+          updated = label_pattern.sub(f"`{asset_name}`", updated)
+
+          if updated == original:
+              print(f"README.md already points to {tag} ({asset_name}).")
+              sys.exit(0)
+
+          with open("README.md", "w", encoding="utf-8", newline="") as f:
+              f.write(updated)
+
+          print(f"Updated README.md direct download links to {tag} ({asset_name}).")
+          PY
+
+      - name: Commit and push if README.md changed
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs(readme): sync direct download link to latest release [skip ci]"
+          git push origin HEAD:main

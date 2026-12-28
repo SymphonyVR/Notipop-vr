@@ -6,13 +6,14 @@
 
 **Lightweight, zero-idle Windows notifications in SteamVR — powered by NexaEngine Embedded**
 
-[![Download Latest Release](https://img.shields.io/github/v/release/SymphonyVR/Notipop-vr?label=Download%20for%20Windows&logo=windows&style=for-the-badge&color=2563eb)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
+[![Download Latest Release](https://img.shields.io/github/v/release/SymphonyVR/Notipop-vr?label=Download%20for%20Windows&logo=windows&style=for-the-badge&color=2563eb)](https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.4.1/notipop-vr-v0.4.1-win64.zip)
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11%20x64-SteamVR-0ea5e9?style=for-the-badge)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-22c55e?style=for-the-badge)](LICENSE-MIT)
 
-### 👉 [Download Latest Release (`notipop-vr-v*-win64.zip`)](https://github.com/SymphonyVR/Notipop-vr/releases/latest)
+### 👉 [Download `notipop-vr-v0.4.1-win64.zip` (Direct Download)](https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.4.1/notipop-vr-v0.4.1-win64.zip)
 
-*Portable unzip-and-run build — no Developer Mode, no admin rights, no installer required.*
+*Portable unzip-and-run build — no Developer Mode, no admin rights, no installer required.*  
+*[Release notes, VirusTotal scans & SHA-256 checksums →](https://github.com/SymphonyVR/Notipop-vr/releases/latest)*
 
 </div>
 
@@ -26,7 +27,7 @@ https://github.com/user-attachments/assets/bb0a4c44-3ecd-4028-9ed9-fe5613d7ce5e
 
 ## Download & Run (Windows)
 
-1. Open the [**Latest Release**](https://github.com/SymphonyVR/Notipop-vr/releases/latest) page and download **`notipop-vr-vX.Y.Z-win64.zip`** under **Assets**.
+1. Click [**Download `notipop-vr-v0.4.1-win64.zip`**](https://github.com/SymphonyVR/Notipop-vr/releases/download/v0.4.1/notipop-vr-v0.4.1-win64.zip) (or browse [all releases](https://github.com/SymphonyVR/Notipop-vr/releases/latest)).
 2. Extract the zip to any folder (for example, `C:\Tools\Notipop-VR\`).
 3. Double-click **`notipop-vr.exe`**.
    - Notipop-VR connects to **SteamVR** automatically (and registers SteamVR auto-start by default).
